@@ -20,6 +20,7 @@ API='https://api.cow.fi/solana/api'
 JUPITER='https://lite-api.jup.ag/tokens/v2/search?query='
 SOL_RPC='https://api.mainnet-beta.solana.com'
 NATIVE='11111111111111111111111111111111'   # native SOL sentinel (base58 of 32 zero bytes)
+WSOL='So11111111111111111111111111111111111111112'  # wrapped SOL — the native-SOL price proxy
 HUGE=str(2**120)                              # synthetic "fully funded" balance/allowance
 UA={'User-Agent':'cowpro-orderbook-viewer/1.0','Accept':'application/json'}
 
@@ -41,7 +42,7 @@ def _jupiter(mints):
         try:
             for t in _get(JUPITER+','.join(mints[i:i+40])):
                 if t.get('id') and t.get('symbol') and t.get('decimals') is not None:
-                    out[t['id']]={'symbol':str(t['symbol'])[:40],'decimals':int(t['decimals'])}
+                    out[t['id']]={'symbol':str(t['symbol'])[:40],'decimals':int(t['decimals']),'usd_price':float(t['usdPrice']) if t.get('usdPrice') else None}
         except Exception:pass
     return out
 
@@ -72,10 +73,12 @@ def collect(source_dir,funding_dir,network='solana'):
     meta_real=_jupiter(sorted(mints))
     for m in sorted(mints-set(meta_real)):
         d=_supply_decimals(m)
-        if d is not None:meta_real[m]={'symbol':m[:6],'decimals':d}
-    meta_real[NATIVE]={'symbol':cfg.get('native_symbol','SOL'),'decimals':9}
+        if d is not None:meta_real[m]={'symbol':m[:6],'decimals':d,'usd_price':None}   # obscure token: no external price
+    meta_real[NATIVE]={'symbol':cfg.get('native_symbol','SOL'),'decimals':9,'usd_price':meta_real.get(WSOL,{}).get('usd_price')}
     # Pipeline compares addresses lowercased, so key metadata lowercased; keep the real mint.
-    metadata={m.lower():{'symbol':v['symbol'],'decimals':v['decimals'],'mint':m,'source':'solana_token_metadata'} for m,v in meta_real.items()}
+    # usd_price is Jupiter's independent USD price (None when unknown) — used to reject bogus
+    # auction reference prices for illiquid tokens (build.py reference-sanity).
+    metadata={m.lower():{'symbol':v['symbol'],'decimals':v['decimals'],'mint':m,'usd_price':v.get('usd_price'),'source':'solana_token_metadata'} for m,v in meta_real.items()}
     accounts={}
     orders=[]
     for o in details:

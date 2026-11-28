@@ -151,6 +151,17 @@ def build_snapshot(work,*,source_dir=None,funding_dir=None,network='mainnet'):
             actual=o['sellToken'].lower()if o['sellToken'].lower()in assets else o['buyToken'].lower()
             if family:assert actual in rates
         aggregate=mode(selected,base,family)
+        # Reference-price sanity (non-EVM only): illiquid Solana tokens get wildly wrong external
+        # prices in the auction — e.g. QILIN referenced at $392 while it is worth ~$0.0002, turning
+        # a real ~$100 order into a $232M phantom. CoW's EVM price feeds are reliable (and there a
+        # lone off-market order is the outlier, not the reference — e.g. a $0.03 rETH limit), so
+        # validate only off EVM, against an independent price (Jupiter usd_price carried in
+        # metadata): with no external price, or a >50x disagreement, drop the reference so no bogus
+        # $ sizing or volume is shown. The order still displays at its own limit price.
+        if reference_available and not cfg.get('evm',True):
+            ref_val=prices[base]*10**int(prior['base_decimals'])/(prices[usdc]*10**int(metadata[usdc]['decimals']))
+            jp=metadata.get(base,{}).get('usd_price')
+            if not jp or not (jp/50<=ref_val<=jp*50):reference_available=False
         quote_modes={q:mode([o for o in selected if q in (o['sellToken'].lower(),o['buyToken'].lower())],base,family)for q in aggregate['quote_usdc_equivalent_rates']}
         p={k:prior[k]for k in ('id','label','base_symbol','base_decimals','base_token')}
         p.update(reference_available=reference_available,reference_usdc_equivalent=text(Fraction(prices[base]*10**p['base_decimals'],prices[usdc]*10**int(metadata[usdc]['decimals'])))if reference_available else '1',order_count=len(aggregate['normalized_orders']),modes={'enriched':aggregate},quote_modes=quote_modes)
