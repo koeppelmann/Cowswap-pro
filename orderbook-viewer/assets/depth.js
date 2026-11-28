@@ -30,8 +30,12 @@
     const rows=(mode?.normalized_orders||[]).filter(r=>BigInt(r.allocated_sell_atoms)>0n);
     const ref=p.reference_available===false?null:Number(p.reference_usdc_equivalent);
     const volume=side=>side==='ask'&&ref===null?null:rows.filter(r=>r.side===side).reduce((sum,r)=>sum+(side==='bid'?Number(r.allocated_quote_atoms)/10**data.metadata[r.quote_token].decimals*Number(mode.quote_usdc_equivalent_rates[r.quote_token]):Number(r.allocated_base_atoms)/10**p.base_decimals*ref),0);
-    const twaps=(p.twap_schedules||[]).filter(r=>Number(r.remaining_parts)>0&&(p.default_quote?r.quote_token===p.default_quote:r.quote_is_stable)).length;
-    return {p,orders:rows.length,buy:volume('bid'),sell:volume('ask'),twaps};
+    const twapRows=(p.twap_schedules||[]).filter(r=>Number(r.remaining_parts)>0&&(p.default_quote?r.quote_token===p.default_quote:r.quote_is_stable));
+    // Buy/Sell volume now includes scheduled TWAP flow (remaining, reference-valued) on the
+    // matching side; TWAPs still show their own count in the TWAPs column.
+    const twapVol=side=>twapRows.filter(r=>r.side===side).reduce((s,r)=>s+Number(r.remaining_usdc_equivalent),0);
+    const add=(lim,tw)=>lim===null?(tw>0?tw:null):lim+tw;
+    return {p,orders:rows.length,buy:add(volume('bid'),twapVol('bid')),sell:add(volume('ask'),twapVol('ask')),twaps:twapRows.length};
   }
   function renderTokenPicker(){
     $('tokenPickerOpen').replaceChildren(document.createTextNode(pair().label+' '));const arrow=document.createElement('span');arrow.textContent='⌄';$('tokenPickerOpen').append(arrow);
@@ -447,7 +451,7 @@
     sel.addEventListener('change',()=>loadNetwork(true,manifest.find(n=>n.key===sel.value)||manifest[0]));
     bindNetworkPicker();updateNetworkButton();if(manifest.length>1)loadNetworkSummaries();
     document.querySelector('main').addEventListener('click',event=>{if(transitioning&&event.target!==sel){event.preventDefault();event.stopImmediatePropagation();}},true);
-    $('pair').title='Funded order count and allocated buy/sell volume in USDC-equivalent for each asset’s default quote view. TWAP schedules are counted separately and excluded from these volumes.';
+    $('pair').title='Funded order count and buy/sell volume (USDC-equivalent) for each asset’s default quote view. Buy/Sell include remaining scheduled TWAP flow on their side; the TWAPs column is the separate schedule count.';
     $('pair').addEventListener('change',selectPair);bindTokenPicker();
     $('market').addEventListener('change',()=>{resetSelection();render();updateURL();});
     $('showUnfunded').addEventListener('change',()=>{bookView=null;highlightOrder(null);renderTable();});
