@@ -86,10 +86,17 @@ class SnapshotCache:
         (self.root/'snapshots').mkdir(exist_ok=True)
         self.requests=RefreshRequests(self.root)
         self._lock=threading.Lock();self._stop=threading.Event();self._thread=None
-        self._state={'refreshing':False,'last_error':None,'last_success':None,'snapshot_id':None,'refresh_seconds':refresh_seconds}
+        self._state={'refreshing':False,'last_error':None,'last_success':None,'snapshot_id':None,'summary':None,'refresh_seconds':refresh_seconds}
         state=self.root/'state.json'
         if state.exists():
-            old=json.loads(state.read_bytes());self._state.update({k:old.get(k)for k in ('last_success','snapshot_id')})
+            old=json.loads(state.read_bytes());self._state.update({k:old.get(k)for k in ('last_success','snapshot_id','summary')})
+        # Always prefer the summary from the durable cached book, so a restart (or a reset
+        # state.json) immediately serves the previous network-picker stats rather than blanks
+        # until each network re-refreshes. The book is the source of truth; state.json is a cache.
+        book=self.outdir/'orderbook.json'
+        if book.exists():
+            try:self._state['summary']=json.loads(book.read_bytes()).get('summary') or self._state['summary']
+            except Exception:pass
         self._write_state()
 
     def _atomic(self,path,raw):

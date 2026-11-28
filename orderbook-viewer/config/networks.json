@@ -122,7 +122,7 @@
       "slug": "polygon",
       "chain_id": 137,
       "rpc_env": "RPC_POLYGON",
-      "rpc_default": "https://polygon-bor-rpc.publicnode.com",
+      "rpc_default": "https://polygon.drpc.org",
       "native_symbol": "POL",
       "usdc": "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359",
       "eth_family": false,
@@ -145,7 +145,8 @@
           "decimals": 18
         }
       },
-      "weth": "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270"
+      "weth": "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270",
+      "batch_size": 60
     },
     "avalanche": {
       "label": "Avalanche",
