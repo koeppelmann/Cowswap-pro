@@ -442,6 +442,16 @@
       totalFills=win.length;
       const ssize=v=>Math.max(4,Math.min(20,Math.sqrt(Math.max(v,1))/12));
       const vfmt=v=>v>=1000?'$'+(v/1000).toFixed(v>=10000?0:1)+'k':'$'+Math.round(v);
+      const qfmt=n=>{
+        if(!Number.isFinite(n)||n<=0)return '';
+        const trim=s=>s.replace(/\.?0+$/,'');
+        if(n>=1e9)return trim((n/1e9).toFixed(n>=1e10?0:1))+'B';
+        if(n>=1e6)return trim((n/1e6).toFixed(n>=1e7?0:1))+'M';
+        if(n>=1e3)return trim((n/1e3).toFixed(n>=1e5?0:1))+'k';
+        if(n>=10)return trim(n.toFixed(n>=100?0:1));
+        if(n>=1)return trim(n.toFixed(2));
+        return trim(n.toFixed(Math.min(6,Math.max(2,-Math.floor(Math.log10(n))+2))));
+      };
       const tfmt=t=>wideWin
         ?new Date(t).toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})
         :new Date(t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});
@@ -455,12 +465,16 @@
       };
       const fmtTooltip=(s,tokSym,cexP,oncP)=>{
         const isBuy=s.side==='buy',sideClr=isBuy?'#8bd4b5':'#e8ada8',qSym=escHtml(s.quote||'');
-        const line1='<b style="color:'+sideClr+'">'+(isBuy?'Buy ':'Sell ')+vfmt(s.vol)+' '+tokSym+'</b>'+(qSym?' <span style="color:#a0a0ab">'+(isBuy?'with ':'for ')+qSym+'</span>':'');
+        const baseQty=s.exec>0?s.vol/s.exec:null,quoteQty=s.quoteUsd>0?s.vol/s.quoteUsd:s.vol;
+        const baseTxt=(baseQty?qfmt(baseQty):vfmt(s.vol))+' '+tokSym;
+        const quoteTxt=qSym?(quoteQty?qfmt(quoteQty)+' ':'')+qSym:'';
+        const usdTag=s.quoteUsd>0?' <span style="color:#7c7c89">('+vfmt(s.vol)+')</span>':'';
+        const line1='<b style="color:'+sideClr+'">'+(isBuy?'Bought ':'Sold ')+baseTxt+'</b>'+(quoteTxt?' <span style="color:#a0a0ab">'+(isBuy?'with ':'for ')+quoteTxt+'</span>'+usdTag:'');
         let line2='Filled <b>'+money(s.exec)+'</b>';
         if(s.limit!=null){
           const r=Math.round((isBuy?(s.limit-s.exec):(s.exec-s.limit))/s.exec*1e4);
           if(r===0)line2+=' <span style="color:#a0a0ab">· at limit</span>';
-          else line2+=' <span style="color:#a0a0ab">· limit '+money(s.limit)+' ·</span> <span style="color:'+(r>0?'#8bd4b5':'#e5aaa4')+'">'+fmtMag(Math.abs(r))+(r>0?' better':' worse')+'</span>';
+          else line2+=' <span style="color:#a0a0ab">· limit '+money(s.limit)+' (</span><span style="color:'+(r>0?'#8bd4b5':'#e5aaa4')+'">'+fmtMag(Math.abs(r))+(r>0?' better':' worse')+'</span><span style="color:#a0a0ab">)</span>';
         }
         const bCex=fmtBench('CEX',s.exec,cexP,s.side),bUni=fmtBench('Uni',s.exec,oncP,s.side);
         const benches=[bCex,bUni].filter(Boolean);
