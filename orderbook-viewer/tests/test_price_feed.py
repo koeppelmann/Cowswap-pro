@@ -1,6 +1,9 @@
 """Unit tests for live price_feed.py: parallel CEX polling, block timestamps, retry on failed mid, 1h window trim, and settlement/CMS decoding."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -81,6 +84,100 @@ class PriceFeedTests(unittest.TestCase):
         with patch.object(price_feed, '_get', return_value=cms_payload):
             solvers = price_feed._cms_solvers()
         self.assertEqual(solvers, {'0xabcd000000000000000000000000000000000001': 'Rizzolver'})
+
+    def test_step_settlements_backfills_24h_retains_12h_and_prioritizes_large_limits(self):
+        usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+        weth = price_feed.WETH_ADDR
+        w = lambda n: f'{n:064x}'
+        wa = lambda a: a[2:].rjust(64, '0')
+
+        def make_trade_log(blk, vol_usdc, px, uid_byte, ts_sec=None):
+            uid = bytes([uid_byte]) * 56
+            eth_atoms = int(vol_usdc / px * 10**18)
+            data = '0x' + wa(usdc) + wa(weth) + w(vol_usdc * 10**6) + w(eth_atoms) + w(0) + w(6 * 32) + w(len(uid)) + uid.hex()
+            lg = {
+                'topics': [price_feed.TRADE_TOPIC],
+                'data': data,
+                'blockNumber': hex(blk),
+                'transactionHash': '0x' + f'{blk:064x}',
+            }
+            if ts_sec is not None:
+                lg['blockTimestamp'] = hex(ts_sec)
+            return lg
+
+        latest = 20_010_000
+        now_ms = 1_800_000_000_000
+        blk_recent = latest - 10                         # ~2 min ago (has blockTimestamp)
+        blk_12h = latest - 3600                          # ~12h ago (no blockTimestamp, fallback test)
+        blk_26h = latest - 7800                          # >24h ago (should be pruned if present)
+
+        all_logs = {
+            blk_recent: [make_trade_log(blk_recent, 1000, 2000, 0x11, ts_sec=(now_ms - 120_000) // 1000)],
+            blk_12h: [make_trade_log(blk_12h, 50_000, 1950, 0x22)],
+        }
+
+        def fake_logs(_rpc, frm, to, _topics=None):
+            out = []
+            for b, lgs in all_logs.items():
+                if frm <= b <= to:
+                    out.extend(lgs)
+            return out
+
+        limit_calls = []
+
+        def fake_limit(uid, side, dec):
+            limit_calls.append(uid)
+            return 1960.0
+
+        settles = [{'t': now_ms - 26 * 3600_000, 'side': 'buy', 'exec': 1900.0, 'limit': 1905.0,
+                    'vol': 500, 'quote': 'USDC', 'uid': '0x' + '99' * 56, 'dec': 6, 'blk': blk_26h}]
+        seen = {settles[0]['uid']}
+        by_uid = {settles[0]['uid']: settles[0]}
+        block_ts = {}
+        scan_state = {'last': 0, 'earliest': 0}
+
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(price_feed, '_settlement_logs', side_effect=fake_logs), \
+             patch.object(price_feed, '_block_time_ms', side_effect=RuntimeError('rpc slow')), \
+             patch.object(price_feed, '_order_limit', side_effect=fake_limit):
+            out_path = Path(td) / 'eth-settlements.json'
+            # Step 1: captures recent 1h head + first backward burst, prunes 26h trade, still backfilling
+            still_going = price_feed.step_settlements(
+                'http://rpc.invalid', now_ms, latest, settles, seen, by_uid, block_ts, scan_state, {}, out_path
+            )
+            self.assertTrue(still_going)
+            data1 = json.loads(out_path.read_bytes())
+            self.assertEqual(data1['window_ms'], 24 * 3600_000)
+            self.assertEqual(len(data1['trades']), 1)  # 26h pruned, recent captured
+            self.assertEqual(data1['trades'][0]['t'], now_ms - 120_000)
+
+            # Drive backfill to completion (~8 steps for 7200 blocks at 8*120=960 blocks/step)
+            steps = 0
+            while still_going and steps < 15:
+                still_going = price_feed.step_settlements(
+                    'http://rpc.invalid', now_ms, latest, settles, seen, by_uid, block_ts, scan_state, {}, out_path
+                )
+                steps += 1
+            self.assertFalse(still_going)
+            data_final = json.loads(out_path.read_bytes())
+            self.assertEqual(data_final['from_block'], latest - price_feed.SETTLE_LOOKBACK_24H)
+            self.assertEqual(data_final['to_block'], latest)
+            self.assertFalse(data_final['backfilling'])
+            self.assertEqual(len(data_final['trades']), 2)
+            # 12h trade got accurate 12s-slot interpolated timestamp (~12h ago), NOT stamped as now_ms!
+            t_12h = next(t for t in data_final['trades'] if t['vol'] == 50_000)
+            self.assertEqual(t_12h['t'], now_ms - 3600 * 12_000)
+            self.assertEqual(t_12h['limit'], 1960.0)
+
+        # Verify _backfill_limits prioritizes largest trade volume first
+        order = []
+        with patch.object(price_feed, '_order_limit', side_effect=lambda u, s, d: (order.append(u), 2000.0)[1]):
+            price_feed._backfill_limits([
+                {'uid': 'small', 'side': 'buy', 'vol': 100, 'dec': 6},
+                {'uid': 'huge', 'side': 'sell', 'vol': 500_000, 'dec': 6},
+                {'uid': 'mid', 'side': 'buy', 'vol': 25_000, 'dec': 6},
+            ], batch=2)
+        self.assertEqual(set(order), {'huge', 'mid'})
 
 
 if __name__ == '__main__':

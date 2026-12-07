@@ -221,7 +221,14 @@
     }
     const key={'24h':'d1','7d':'d7','30d':'d30'}[priceRange];
     const h=(histData&&histData[key])||[];
-    return h.length?[{t:h.map(d=>d[0]),p:h.map(d=>d[1]),color:'#f2cf72',name:'ETH/USD',step:false}]:[];
+    if(!h.length)return [];
+    const t=h.map(d=>d[0]),p=h.map(d=>d[1]);
+    // Extend the 24h series to the latest live CEX price so recent fills (after the last 5m kline) stay in-window.
+    const lat=priceData&&priceData.latest;
+    if(priceRange==='24h'&&lat&&Number.isFinite(lat.cex)&&Number.isFinite(lat.t)&&lat.t>t[t.length-1]){
+      t.push(lat.t);p.push(lat.cex);
+    }
+    return [{t,p,color:'#f2cf72',name:'ETH/USD',step:false}];
   }
   function updateBandButton(){
     const btn=$('bandBtn'),val=$('bandBtnVal');
@@ -319,16 +326,17 @@
       );
     }
     if(statsEl&&statsEl.replaceChildren&&typeof document!=='undefined'&&document.createElement){
+      const loading24=priceRange==='24h'&&Boolean(settleData&&settleData.backfilling);
       if(!totalCount){
-        statsEl.textContent='No fills in window';
+        statsEl.textContent=loading24?'Loading 24h fills…':'No fills in window';
         statsEl.title='';
       }else{
-        const baseTxt=shownCount<totalCount?(shownCount+' of '+totalCount):(totalCount+(totalCount===1?' fill':' fills'));
+        const baseTxt=(shownCount<totalCount?(shownCount+' of '+totalCount):(totalCount+(totalCount===1?' fill':' fills')))+(loading24?' · loading 24h…':'');
         if(cexBandBps>0){
           const bSpan=document.createElement('span');bSpan.className='band-stat';
           bSpan.textContent=inBandShown+' in ±'+cexBandBps+' bps';
           statsEl.replaceChildren(document.createTextNode(baseTxt+' · '),bSpan);
-          statsEl.title=inBandTotal+' of '+totalCount+' total fills in window executed within ±'+cexBandBps+' bps of CEX median';
+          statsEl.title=inBandTotal+' of '+totalCount+' total fills in window executed within ±'+cexBandBps+' bps of CEX reference';
         }else{
           statsEl.textContent=baseTxt;
           statsEl.title=shownCount+' largest fills plotted (of '+totalCount+' total in window)';
@@ -423,18 +431,24 @@
     const settleTr=[];
     let shownFills=0,totalFills=0,inBandShown=0,inBandTotal=0;
     if(settleData&&Array.isArray(settleData.trades)&&tmax!=null){
-      const lo=Math.min(tmin,tmax),hi=Math.max(tmin,tmax);
+      const lo=Math.min(tmin,tmax),hi=Math.max(tmin,tmax),wideWin=(hi-lo)>6*3600000;
       const win=settleData.trades.filter(s=>s.t>=lo&&s.t<=hi&&Number.isFinite(s.exec));
       totalFills=win.length;
       const ssize=v=>Math.max(4,Math.min(20,Math.sqrt(Math.max(v,1))/12));
       const vfmt=v=>v>=1000?'$'+(v/1000).toFixed(v>=10000?0:1)+'k':'$'+Math.round(v);
-      const tfmt=t=>new Date(t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+      const tfmt=t=>wideWin
+        ?new Date(t).toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})
+        :new Date(t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});
       const bps=(a,b)=>b?((a-b)/b*1e4>=0?'+':'')+((a-b)/b*1e4).toFixed(0)+' bps':'—';
-      const nearP=(arr,t)=>{if(!arr||!arr.length)return null;let best=arr[0],bd=Math.abs(arr[0].t-t);for(const d of arr){const dd=Math.abs(d.t-t);if(dd<bd){bd=dd;best=d;}}return best.p;};
-      const cexA=(priceData&&priceData.cex)||[],oncA=(priceData&&priceData.onchain)||[];
-      // CEX band: when active (1-10 bps), fills executed within ±bps of the CEX median at their
+      const nearP=(arr,t,maxDiff)=>{if(!arr||!arr.length)return null;let best=arr[0],bd=Math.abs(arr[0].t-t);for(const d of arr){const dd=Math.abs(d.t-t);if(dd<bd){bd=dd;best=d;}}return bd<=maxDiff?best.p:null;};
+      const nearHist=(rows,t,maxDiff)=>{if(!rows||!rows.length)return null;let best=rows[0],bd=Math.abs(rows[0][0]-t);for(const d of rows){const dd=Math.abs(d[0]-t);if(dd<bd){bd=dd;best=d;}}return bd<=maxDiff?best[1]:null;};
+      const cexA=(priceData&&priceData.cex)||[],oncA=(priceData&&priceData.onchain)||[],histD1=(histData&&histData.d1)||[];
+      // Match fills to the live 1s CEX median (within 2m) first, falling back to 5m ETH/USD klines (within 6m) for 24h fills.
+      const cexAt=t=>nearP(cexA,t,120000)??nearHist(histD1,t,360000);
+      const oncAt=t=>nearP(oncA,t,120000);
+      // CEX band: when active (1-10 bps), fills executed within ±bps of the CEX reference at their
       // time stay solid; fills (and their whiskers) outside the band fade while remaining legible. Off (0) -> all solid.
-      const inBand=s=>{if(!cexBandBps)return true;const m=nearP(cexA,s.t);if(m==null)return true;return Math.abs(s.exec-m)<=m*cexBandBps/1e4;};
+      const inBand=s=>{if(!cexBandBps)return true;const m=cexAt(s.t);if(m==null)return true;return Math.abs(s.exec-m)<=m*cexBandBps/1e4;};
       const bandBase=s=>inBand(s)?1:0.24;
       for(const s of win)if(inBand(s))inBandTotal++;
       const bucket=s=>{const n=(s.solver||'').toLowerCase();return /rizz/.test(n)?'Rizzolver':/fusion/.test(n)?'Dfusion':'Other';};
@@ -466,7 +480,7 @@
           customdata:fs.map(s=>{const imp=s.limit==null?null:(s.side==='buy'?(s.limit-s.exec)/s.exec*1e4:(s.exec-s.limit)/s.exec*1e4);
             return [s.side==='buy'?'Buy ETH':'Sell ETH',vfmt(s.vol),'$'+s.exec.toFixed(2),s.limit==null?'—':'$'+s.limit.toFixed(2),
               imp==null?'':(imp>=0?'+':'')+imp.toFixed(0)+' bps',tfmt(s.t),s.uid,
-              bps(s.exec,nearP(oncA,s.t)),bps(s.exec,nearP(cexA,s.t)),s.side==='buy'?(escHtml(s.quote)+' → ETH'):('ETH → '+escHtml(s.quote)),escHtml(s.solver||'unknown')];}),
+              bps(s.exec,oncAt(s.t)),bps(s.exec,cexAt(s.t)),s.side==='buy'?(escHtml(s.quote)+' → ETH'):('ETH → '+escHtml(s.quote)),escHtml(s.solver||'unknown')];}),
           hovertemplate:'<b>%{customdata[0]}</b> · %{customdata[9]} · %{customdata[1]}<br>exec %{customdata[2]} · limit %{customdata[3]} (%{customdata[4]} vs limit)'+
             '<br>vs Uniswap mid %{customdata[7]} · vs CEX %{customdata[8]}<br>solver %{customdata[10]}<br><span style="color:#9a9aa6">%{customdata[5]} · click ↗ Explorer</span><extra></extra>'});
       }
@@ -596,7 +610,7 @@
   function wireCexBandLegend(chart){
     if(viewMode==='depth'||!chart||!chart.querySelectorAll)return;
     const p=ensureBandPanel();if(!p)return;let target=null;
-    chart.querySelectorAll('.legend .traces').forEach(n=>{const txt=n.querySelector('.legendtext');if(txt&&txt.textContent.trim()==='CEX median')target=n;});
+    chart.querySelectorAll('.legend .traces').forEach(n=>{const txt=n.querySelector('.legendtext');const lbl=txt&&txt.textContent.trim();if(lbl==='CEX median'||lbl==='ETH/USD')target=n;});
     if(!target||target._cexWired)return;target._cexWired=true;target.style.cursor='ns-resize';
     target.addEventListener('mouseenter',()=>{if(!bandPinned)openBandPanelAt(target,false);});
     target.addEventListener('mouseleave',()=>{if(bandPinned)return;clearTimeout(bandHideTO);bandHideTO=setTimeout(()=>{hideBandPanel();},260);});
@@ -946,7 +960,7 @@
     document.addEventListener('pointerdown',e=>{if(bandPanel&&!bandPanel.hidden&&!bandPanel.contains(e.target)&&e.target!==$('bandBtn')&&!$('bandBtn')?.contains(e.target))hideBandPanel();const fp=$('fillsPopover');if(fp&&!fp.hidden&&!fp.contains(e.target)&&e.target!==$('fillsBtn')&&!$('fillsBtn')?.contains(e.target))hideFillsPopover();});
     if($('fillColor'))$('fillColor').addEventListener('change',()=>{fillColor=$('fillColor').value;if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});
     if($('fillTop')){let fillRAF;$('fillTop').addEventListener('input',()=>{fillTop=+$('fillTop').value;if($('fillTopVal'))$('fillTopVal').textContent=fillTop;cancelAnimationFrame(fillRAF);fillRAF=requestAnimationFrame(()=>{if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});});}
-    if($('priceRange'))$('priceRange').addEventListener('change',()=>{priceRange=$('priceRange').value;livePriceRange=null;if(viewMode!=='depth')pollPrice();updateURL();});
+    if($('priceRange'))$('priceRange').addEventListener('change',async()=>{priceRange=$('priceRange').value;livePriceRange=null;if(viewMode!=='depth'&&livePair()){if(['24h','7d','30d'].includes(priceRange)&&(!histData||Date.now()-histAt>60000)){try{const r=await fetch('price/eth-hist.json',{cache:'no-store'});if(r.ok){histData=await r.json();histAt=Date.now();}}catch{}}renderLive({reuseCommon:true});pollPrice();}updateURL();});
     if($('fullscreen'))$('fullscreen').addEventListener('click',toggleFullscreen);
     document.addEventListener('fullscreenchange',()=>fsApply(document.fullscreenElement===document.querySelector('.chart-panel')));
     document.addEventListener('keydown',e=>{if(e.key==='Escape'){const fp=$('fillsPopover');if(bandPanel&&!bandPanel.hidden)hideBandPanel();else if(fp&&!fp.hidden)hideFillsPopover();else if(!document.fullscreenElement&&document.querySelector('.chart-panel.fullscreen'))fsApply(false);}});
