@@ -323,13 +323,26 @@ class PriceFeedTests(unittest.TestCase):
         with patch.object(price_feed, '_get', return_value={'sellAmount': str(100 * 10**18), 'buyAmount': str(5 * 10**17)}):
             self.assertEqual(price_feed._order_limit('0x2', 'sell', 18, base_dec=18, quote_usd=1600.0), 8.0)
 
-        # 5. _eth_usd_at prefers 1s CEX within 2m, else 5m d1 klines within 15m, else nearest
+        # 5. _eth_usd_at prefers 1s CEX within 2m, else linearly interpolated 5m d1 klines within 15m, else nearest
         cex = [{'t': now_ms - 30_000, 'p': 1602.0}, {'t': now_ms, 'p': 1605.0}]
-        d1 = [[now_ms - 3600_000, 1550.0], [now_ms - 300_000, 1590.0]]
+        d1 = [[now_ms - 3600_000, 1550.0], [now_ms - 600_000, 1580.0], [now_ms - 300_000, 1590.0]]
         self.assertEqual(price_feed._eth_usd_at(now_ms - 25_000, cex, d1), 1602.0)
+        self.assertEqual(price_feed._eth_usd_at(now_ms - 450_000, [], d1), 1585.0)  # midpoint interpolation
         self.assertEqual(price_feed._eth_usd_at(now_ms - 3500_000, cex, d1), 1550.0)
         self.assertEqual(price_feed._eth_usd_at(now_ms - 7200_000, [], d1), 1550.0)
         self.assertIsNone(price_feed._eth_usd_at(now_ms, [], []))
+
+        # 6. _klines stamps each candle's close price at closeTime + 1 (clamped to now for open candle)
+        now_sec = 1_800_000_120.0
+        now_k = int(now_sec * 1000)
+        fake_rows = [
+            [now_k - 420_000, '0.085', '0.086', '0.084', '0.0858', '100', now_k - 120_001],  # closed 2m ago
+            [now_k - 120_000, '0.0858', '0.0862', '0.0857', '0.0860', '50', now_k + 179_999],  # still open
+        ]
+        with patch.object(price_feed, '_get', return_value=fake_rows), \
+             patch.object(price_feed.time, 'time', return_value=now_sec):
+            kl = price_feed._klines('5m', 2, symbol='COWUSDT')
+        self.assertEqual(kl, [[now_k - 120_000, 0.0858], [now_k, 0.086]])
 
 
 if __name__ == '__main__':

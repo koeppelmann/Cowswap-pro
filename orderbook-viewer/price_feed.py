@@ -288,8 +288,11 @@ def _uni_mid(url, block_tag='latest'):
 
 def _klines(interval, limit, symbol='ETHUSDT'):
     rows = _get(f'https://api.binance.com/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}', timeout=8)
-    # each row: [openTime, open, high, low, close, ...] -> [openTime(ms), close]
-    return [[int(r[0]), _round_price(float(r[4]))] for r in rows]
+    # each row: [openTime, open, high, low, close, ..., closeTime, ...] -> [closeTime(ms), close]
+    # Stamp each candle's close price at its closeTime (clamped to now for the live open candle)
+    # instead of openTime, which shifts 5m/1h/4h history early by one full bar.
+    now_ms = int(time.time() * 1000)
+    return [[min(now_ms, int(r[6]) + 1) if len(r) > 6 else int(r[0]), _round_price(float(r[4]))] for r in rows]
 
 
 def _history(symbol='ETHUSDT'):
@@ -380,15 +383,23 @@ def _decode_trade(lg):
 
 
 def _eth_usd_at(t_ms, cex_pts, d1_rows):
-    """Best ETH/USD price at timestamp t_ms: live 1s CEX within 2m -> 5m klines within 15m -> nearest available."""
+    """Best ETH/USD price at timestamp t_ms: live 1s CEX within 2m -> interpolated 5m klines within 15m -> nearest."""
     if cex_pts:
         best = min(cex_pts, key=lambda d: abs(d['t'] - t_ms))
         if abs(best['t'] - t_ms) <= 120_000 and best.get('p', 0) > 0:
             return float(best['p'])
     if d1_rows:
+        prev = None
+        for r in d1_rows:
+            if r[0] == t_ms and r[1] > 0:
+                return float(r[1])
+            if r[0] > t_ms:
+                if prev and (r[0] - prev[0]) <= 15 * 60_000 and prev[1] > 0 and r[1] > 0:
+                    frac = (t_ms - prev[0]) / (r[0] - prev[0])
+                    return float(prev[1] + (r[1] - prev[1]) * frac)
+                break
+            prev = r
         best = min(d1_rows, key=lambda r: abs(r[0] - t_ms))
-        if abs(best[0] - t_ms) <= 15 * 60_000 and best[1] > 0:
-            return float(best[1])
         if best[1] > 0:
             return float(best[1])
     if cex_pts and cex_pts[-1].get('p', 0) > 0:
