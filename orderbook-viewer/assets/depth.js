@@ -253,9 +253,15 @@
     const depth=C.traces.map(t=>horizontal
       ?{...t,x:t.y,y:t.x,xaxis:'x2',yaxis:'y',fill:t.fill==='tozeroy'?'tozerox':t.fill}
       :{...t,xaxis:'x',yaxis:'y2'});
+    // Each price line is its own independent legend entry (no legendgroup → click toggles one line).
     const price=lines.map(l=>horizontal
-      ?{type:'scatter',mode:'lines',x:l.t,y:l.p,xaxis:'x',yaxis:'y',line:{color:l.color,width:1.6,shape:l.step?'hv':'linear'},name:l.name,legendgroup:'price',hovertemplate:l.name+' $%{y:,.2f}<extra></extra>'}
-      :{type:'scatter',mode:'lines',x:l.p,y:l.t,xaxis:'x',yaxis:'y',line:{color:l.color,width:1.6,shape:l.step?'vh':'linear'},name:l.name,legendgroup:'price',hovertemplate:l.name+' $%{x:,.2f}<extra></extra>'});
+      ?{type:'scatter',mode:'lines',x:l.t,y:l.p,xaxis:'x',yaxis:'y',line:{color:l.color,width:1.6,shape:l.step?'hv':'linear'},name:l.name,hovertemplate:l.name+' $%{y:,.2f}<extra></extra>'}
+      :{type:'scatter',mode:'lines',x:l.p,y:l.t,xaxis:'x',yaxis:'y',line:{color:l.color,width:1.6,shape:l.step?'vh':'linear'},name:l.name,hovertemplate:l.name+' $%{x:,.2f}<extra></extra>'});
+    // Preserve each trace's show/hide across the live re-render so a legend click sticks (clicking a
+    // legend entry sets visible:'legendonly'; without this the next poll would reset it to visible).
+    const allTraces=[...depth,...price],prevVis={},cur=$('chart').data;
+    if(cur)for(const t of cur)if(t.name)prevVis[t.name]=t.visible;
+    for(const t of allTraces)if(t.name in prevVis&&prevVis[t.name]!==undefined)t.visible=prevVis[t.name];
     const mobile=window.innerWidth<600,grid='#202027';
     const priceAx={title:{text:'Price · $ / '+symbol(),font:{size:11}},tickprefix:'$',tickformat:C.ref<0.001?'.3g':C.ref<10?',.4f':',.0f',showgrid:false,zeroline:false,range:priceRng,autorange:false};
     const timeAx={type:'date',gridcolor:grid,zeroline:false,fixedrange:true};
@@ -269,7 +275,7 @@
     const layout=horizontal
       ?{yaxis:{...priceAx,domain:[0,1],anchor:'x'},xaxis:{...timeAx,...tRangeH,domain:[0,1],anchor:'y',title:{text:'time →',font:{size:11}}},xaxis2:{...volAx,domain:[0,1],anchor:'y',overlaying:'x',side:'top',range:[upper,0]}}
       :{xaxis:{...priceAx,domain:[0,1],anchor:'y'},yaxis:{...timeAx,...tRangeV,domain:[0,1],anchor:'x',title:{text:'time · now ↓',font:{size:11}}},yaxis2:{...volAx,domain:[0,1],anchor:'x',overlaying:'y',side:'right',range:[0,upper]}};
-    const plotted=Plotly.react('chart',[...depth,...price],{paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:chartHeight(),margin:{l:mobile?55:70,r:22,t:34,b:48},legend:{orientation:'h',x:0,y:1.08,font:{size:11},tracegroupgap:12},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11},namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-eth-live'}});
+    const plotted=Plotly.react('chart',allTraces,{paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:chartHeight(),margin:{l:mobile?55:70,r:22,t:34,b:48},legend:{orientation:'h',x:0,y:1.08,font:{size:11},tracegroupgap:12,itemclick:'toggle',itemdoubleclick:'toggleothers'},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11},namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-eth-live'}});
     updateVisibleCount(priceRng);
     Promise.resolve(plotted).then(()=>bindChartHandlers($('chart')));
   }
