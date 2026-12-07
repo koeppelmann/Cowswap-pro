@@ -80,3 +80,6 @@ body.chart-fs{overflow:hidden}
 #fillFilter input[type=range]{accent-color:var(--accent);width:84px;height:4px;cursor:pointer;vertical-align:middle}
 #fillFilter #fillTopVal{font-variant-numeric:tabular-nums;color:var(--text);min-width:12px;text-align:right}
 .live-view-filter select{max-width:145px}@media(max-width:600px){.live-view-filter select{max-width:130px}}
+.cex-band{position:fixed;z-index:2500;background:#17171b;border:1px solid #3a3a43;border-radius:8px;padding:8px 11px;font-size:11px;color:var(--muted);box-shadow:0 8px 24px #0007;display:flex;align-items:center;gap:8px;white-space:nowrap}
+.cex-band b{color:var(--text);font-variant-numeric:tabular-nums;min-width:22px;display:inline-block;text-align:center}
+.cex-band input[type=range]{accent-color:#e8c46a;width:92px;height:4px;cursor:pointer;vertical-align:middle}

@@ -5,7 +5,7 @@
   // Multichain: all book/status/refresh fetches are prefixed with the selected network
   // (books live at <network>/…); explorer/swap links use that network's chain context.
   let NET=null,networkEpoch=0,networkController=null,transitioning=false,networkManifest=[],networkSummaries={};
-  let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,settleData=null,pricePollTimer=null,pricePolling=false,livePriceRange=null,liveCommonCache=null,liveLegendVis={},liveLegendGrp={},liveZoomRAF=0,hoverActive=false,settleHoverTO=null,fillTop=5,fillColor='side';
+  let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,settleData=null,pricePollTimer=null,pricePolling=false,livePriceRange=null,liveCommonCache=null,liveLegendVis={},liveLegendGrp={},liveZoomRAF=0,hoverActive=false,settleHoverTO=null,fillTop=5,fillColor='side',cexBandBps=0,bandOpen=false,bandHideTO=null,bandPanel=null;
   const escHtml=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
   const escSel=s=>(typeof CSS!=='undefined'&&CSS.escape)?CSS.escape(s):String(s).replace(/["\\]/g,'\\$&');
   const FALLBACK_NET={key:'mainnet',label:'Ethereum',slug:'mainnet',chain_id:1,cow_explorer:'',token_explorer:'https://etherscan.io'};
@@ -83,7 +83,7 @@
   }
   function updateURL(){const url=new URL(location.href);url.search='';if(NET)url.searchParams.set('chain',NET.key);url.searchParams.set('token',pair().id);if($('market').value!=='all')url.searchParams.set('quote',data.metadata[$('market').value].symbol);if(viewMode!=='depth'&&livePair()){url.searchParams.set('view',viewMode);if(priceRange&&priceRange!=='1h')url.searchParams.set('history',priceRange);}history.replaceState(null,'',url);}
   function selectPair({skipRender=false}={}){renderTokenPicker();userViewport=null;livePriceRange=null;liveCommonCache=null;const p=pair();renderConversions();$('window').value='quotes';$('depth').querySelector('[value=base]').textContent=p.base_symbol;$('reference').textContent=p.reference_available===false?'—':money(p.reference_usdc_equivalent);$('reference').title=p.reference_available===false?'Reference unavailable in latest auction':p.reference_usdc_equivalent+' USDC-equivalent per '+p.base_symbol;resetSelection();markets();if(p.default_quote&&[...$('market').options].some(o=>o.value===p.default_quote))$('market').value=p.default_quote;updateViewToggle();if(!skipRender){render();updateURL();}}
-  function updateViewToggle(){const el=$('viewModeFilter');if(!el)return;const canLive=livePair();el.hidden=!canLive;const liveCtl=!canLive||viewMode==='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=liveCtl;if($('fillFilter'))$('fillFilter').hidden=liveCtl;if($('fillColorFilter'))$('fillColorFilter').hidden=liveCtl;if(!canLive&&viewMode!=='depth'){viewMode='depth';$('viewMode').value='depth';stopPricePoll();}else if(canLive&&viewMode!=='depth'){startPricePoll();}}
+  function updateViewToggle(){const el=$('viewModeFilter');if(!el)return;const canLive=livePair();el.hidden=!canLive;const liveCtl=!canLive||viewMode==='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=liveCtl;if($('fillFilter'))$('fillFilter').hidden=liveCtl;if($('fillColorFilter'))$('fillColorFilter').hidden=liveCtl;if(liveCtl&&bandPanel){bandPanel.hidden=true;bandOpen=false;}if(!canLive&&viewMode!=='depth'){viewMode='depth';$('viewMode').value='depth';stopPricePoll();}else if(canLive&&viewMode!=='depth'){startPricePoll();}}
   function renderConversions(){const entries=pair().conversions||[];$('conversionPanel').hidden=!entries.length;$('conversions').replaceChildren();for(const c of entries){const tr=cells($('conversions'),[c.symbol,fmt(c.eth_per_token,10),c.source?'Reference ⓘ':'—']);tr.title=c.source||'';tr.children[2].title=c.source||'';}}
   function resetSelection(){selectedTwap=null;$('takeOrder').hidden=false;$('detailTitle').textContent='Selected order';CowProTakeUI.clearOrder();bookView=null;selectedUid=null;$('orderDetail').hidden=true;$('orderSearch').value='';}
   function markets() {
@@ -272,6 +272,9 @@
       const bps=(a,b)=>b?((a-b)/b*1e4>=0?'+':'')+((a-b)/b*1e4).toFixed(0)+' bps':'—';
       const nearP=(arr,t)=>{if(!arr||!arr.length)return null;let best=arr[0],bd=Math.abs(arr[0].t-t);for(const d of arr){const dd=Math.abs(d.t-t);if(dd<bd){bd=dd;best=d;}}return best.p;};
       const cexA=(priceData&&priceData.cex)||[],oncA=(priceData&&priceData.onchain)||[];
+      // CEX band: when active (1-10 bps), fills executed within ±bps of the CEX median at their
+      // time stay solid; fills outside the band fade. Off (0) → everything solid.
+      const bandBase=s=>{if(!cexBandBps)return 1;const m=nearP(cexA,s.t);if(m==null)return 1;return Math.abs(s.exec-m)<=m*cexBandBps/1e4?1:0.28;};
       const bucket=s=>{const n=(s.solver||'').toLowerCase();return /rizz/.test(n)?'Rizzolver':/fusion/.test(n)?'Dfusion':'Other';};
       const bySolver=fillColor==='solver';
       const groups=bySolver
@@ -286,10 +289,10 @@
         for(const s of fs){if(s.limit==null)continue;const a=at(s.exec,s.t),b=at(s.limit,s.t);wx.push(a.x,b.x,null);wy.push(a.y,b.y,null);}
         if(wx.length)settleTr.push({x:wx,y:wy,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.3},opacity:0.65,hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true,wh:true}});
         settleTr.push({x:fs.map(s=>at(s.exec,s.t).x),y:fs.map(s=>at(s.exec,s.t).y),xaxis:'x',yaxis:'y',mode:'markers',
-          marker:{symbol:horizontal?'line-ew-open':'line-ns-open',size:12,color:c,line:{color:c,width:1.7}},hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true}});
+          marker:{symbol:horizontal?'line-ew-open':'line-ns-open',size:12,color:c,opacity:fs.map(bandBase),line:{color:c,width:1.7}},hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true}});
         settleTr.push({x:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).x),y:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).y),
           xaxis:'x',yaxis:'y',mode:'markers',name:label,legendgroup:grp,meta:{settle:true},
-          marker:{size:fs.map(s=>ssize(s.vol)),color:fc,line:{color:c,width:1.4}},
+          marker:{size:fs.map(s=>ssize(s.vol)),color:fc,opacity:fs.map(bandBase),line:{color:c,width:1.4}},
           customdata:fs.map(s=>{const imp=s.limit==null?null:(s.side==='buy'?(s.limit-s.exec)/s.exec*1e4:(s.exec-s.limit)/s.exec*1e4);
             return [s.side==='buy'?'Buy ETH':'Sell ETH',vfmt(s.vol),'$'+s.exec.toFixed(2),s.limit==null?'—':'$'+s.limit.toFixed(2),
               imp==null?'':(imp>=0?'+':'')+imp.toFixed(0)+' bps',tfmt(s.t),s.uid,
@@ -321,7 +324,28 @@
       :{xaxis:{...priceAx,domain:[0,1],anchor:'y'},yaxis:{...timeAx,...tRangeV,domain:[0,1],anchor:'x',title:{text:'time · now ↓',font:{size:11}}},yaxis2:{...volAx,domain:[0,1],anchor:'x',overlaying:'y',side:'right',range:[0,upper]}};
     const plotted=Plotly.react('chart',allTraces,{paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:chartHeight(),margin:{l:mobile?55:70,r:22,t:34,b:48},legend:{orientation:'h',x:0,y:1.08,font:{size:11},tracegroupgap:12,itemclick:'toggle',itemdoubleclick:'toggleothers'},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11},namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-eth-live'}});
     updateVisibleCount(priceRng);
-    Promise.resolve(plotted).then(()=>bindChartHandlers($('chart')));
+    Promise.resolve(plotted).then(()=>{bindChartHandlers($('chart'));wireCexBandLegend($('chart'));});
+  }
+  function ensureBandPanel(){
+    if(bandPanel)return bandPanel;
+    if(typeof document==='undefined'||!document.body||!document.createElement)return null;
+    const p=document.createElement('div');p.className='cex-band';p.hidden=true;
+    p.innerHTML='CEX band ±<b id="cexBandVal">off</b> bps<input type="range" id="cexBandRange" min="0" max="10" step="1" value="0" aria-label="CEX price band in bps">';
+    document.body.appendChild(p);
+    p.addEventListener('mouseenter',()=>{clearTimeout(bandHideTO);bandOpen=true;});
+    p.addEventListener('mouseleave',()=>{clearTimeout(bandHideTO);bandHideTO=setTimeout(()=>{p.hidden=true;bandOpen=false;},260);});
+    p.querySelector('#cexBandRange').addEventListener('input',e=>{cexBandBps=+e.target.value;$('cexBandVal').textContent=cexBandBps||'off';clearTimeout(bandHideTO);bandOpen=true;if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});
+    return (bandPanel=p);
+  }
+  // Hover the "CEX median" legend entry → reveal the band slider anchored beneath it. Re-wired after
+  // each live re-render (Plotly rebuilds the legend); the poll pauses while the panel is open (bandOpen).
+  function wireCexBandLegend(chart){
+    if(viewMode==='depth'||!chart||!chart.querySelectorAll)return;
+    const p=ensureBandPanel();if(!p)return;let target=null;
+    chart.querySelectorAll('.legend .traces').forEach(n=>{const txt=n.querySelector('.legendtext');if(txt&&txt.textContent.trim()==='CEX median')target=n;});
+    if(!target||target._cexWired)return;target._cexWired=true;target.style.cursor='ns-resize';
+    target.addEventListener('mouseenter',()=>{clearTimeout(bandHideTO);bandOpen=true;const r=target.getBoundingClientRect();p.hidden=false;p.style.left=Math.max(8,Math.min(r.left,window.innerWidth-p.offsetWidth-8))+'px';p.style.top=(r.bottom+6)+'px';});
+    target.addEventListener('mouseleave',()=>{clearTimeout(bandHideTO);bandHideTO=setTimeout(()=>{p.hidden=true;bandOpen=false;},260);});
   }
   async function pollPrice(){
     if(pricePolling||document.hidden)return;
@@ -334,7 +358,7 @@
       if(['24h','7d','30d'].includes(priceRange)&&(!histData||Date.now()-histAt>60000)){
         try{const r=await fetch('price/eth-hist.json',{cache:'no-store'});if(r.ok){histData=await r.json();histAt=Date.now();}}catch{}
       }
-      if(viewMode!=='depth'&&livePair()&&!hoverActive)renderLive({reuseCommon:true});   // pause re-render while a fill is hovered
+      if(viewMode!=='depth'&&livePair()&&!hoverActive&&!bandOpen)renderLive({reuseCommon:true});   // pause re-render while a fill is hovered or the band panel is open
     }finally{pricePolling=false;}
   }
   function startPricePoll(){if(pricePollTimer)return;pollPrice();pricePollTimer=setInterval(pollPrice,1500);}
@@ -455,9 +479,7 @@
         else{const a=new Array(t.x.length).fill(0.16);if(i===pt.curveNumber)a[pt.pointNumber]=1;mop.push(a);op.push(1);}});
       if(idx.length)Plotly.restyle(chart,{'marker.opacity':mop,opacity:op},idx);});
     chart.on('plotly_unhover',()=>{if(!hoverActive)return;clearTimeout(settleHoverTO);
-      settleHoverTO=setTimeout(()=>{hoverActive=false;const idx=[],mop=[],op=[];
-        (chart.data||[]).forEach((t,i)=>{if(!(t.meta&&t.meta.settle))return;idx.push(i);mop.push(1);op.push(t.meta.deco?(t.meta.wh?0.65:1):1);});
-        if(idx.length)Plotly.restyle(chart,{'marker.opacity':mop,opacity:op},idx);},90);});
+      settleHoverTO=setTimeout(()=>{hoverActive=false;if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});},90);});   // re-render restores base opacity incl. CEX band
     chart.on('plotly_relayout',event=>{
       if(yClamp)return;
       if(viewMode!=='depth'){handleLiveZoom(chart,event);return;}
