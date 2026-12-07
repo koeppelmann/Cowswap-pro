@@ -5,7 +5,7 @@
   // Multichain: all book/status/refresh fetches are prefixed with the selected network
   // (books live at <network>/…); explorer/swap links use that network's chain context.
   let NET=null,networkEpoch=0,networkController=null,transitioning=false,networkManifest=[],networkSummaries={};
-  let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,pricePollTimer=null,livePriceRange=null;
+  let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,pricePollTimer=null,livePriceHalf=null,liveZoomRAF=0;
   const FALLBACK_NET={key:'mainnet',label:'Ethereum',slug:'mainnet',chain_id:1,cow_explorer:'',token_explorer:'https://etherscan.io'};
   const api=(p,net=NET)=>(net?net.key+'/':'')+p;
   // Solana mints/accounts are case-sensitive base58 but the pipeline lowercases them; the
@@ -80,7 +80,7 @@
     $('networkPicker').addEventListener('click',e=>{if(e.target===$('networkPicker')){const r=e.target.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.target.close();}});
   }
   function updateURL(){const url=new URL(location.href);url.search='';if(NET)url.searchParams.set('chain',NET.key);url.searchParams.set('token',pair().id);if($('market').value!=='all')url.searchParams.set('quote',data.metadata[$('market').value].symbol);history.replaceState(null,'',url);}
-  function selectPair(){renderTokenPicker();userViewport=null;livePriceRange=null;const p=pair();renderConversions();$('window').value='quotes';$('depth').querySelector('[value=base]').textContent=p.base_symbol;$('reference').textContent=p.reference_available===false?'—':money(p.reference_usdc_equivalent);$('reference').title=p.reference_available===false?'Reference unavailable in latest auction':p.reference_usdc_equivalent+' USDC-equivalent per '+p.base_symbol;resetSelection();markets();if(p.default_quote&&[...$('market').options].some(o=>o.value===p.default_quote))$('market').value=p.default_quote;updateViewToggle();render();updateURL();}
+  function selectPair(){renderTokenPicker();userViewport=null;livePriceHalf=null;const p=pair();renderConversions();$('window').value='quotes';$('depth').querySelector('[value=base]').textContent=p.base_symbol;$('reference').textContent=p.reference_available===false?'—':money(p.reference_usdc_equivalent);$('reference').title=p.reference_available===false?'Reference unavailable in latest auction':p.reference_usdc_equivalent+' USDC-equivalent per '+p.base_symbol;resetSelection();markets();if(p.default_quote&&[...$('market').options].some(o=>o.value===p.default_quote))$('market').value=p.default_quote;updateViewToggle();render();updateURL();}
   function updateViewToggle(){const el=$('viewModeFilter');if(!el)return;const canLive=livePair();el.hidden=!canLive;if($('priceRangeFilter'))$('priceRangeFilter').hidden=!canLive||viewMode==='depth';if(!canLive&&viewMode!=='depth'){viewMode='depth';$('viewMode').value='depth';stopPricePoll();}else if(canLive&&viewMode!=='depth'){startPricePoll();}}
   function renderConversions(){const entries=pair().conversions||[];$('conversionPanel').hidden=!entries.length;$('conversions').replaceChildren();for(const c of entries){const tr=cells($('conversions'),[c.symbol,fmt(c.eth_per_token,10),c.source?'Reference ⓘ':'—']);tr.title=c.source||'';tr.children[2].title=c.source||'';}}
   function resetSelection(){selectedTwap=null;$('takeOrder').hidden=false;$('detailTitle').textContent='Selected order';CowProTakeUI.clearOrder();bookView=null;selectedUid=null;$('orderDetail').hidden=true;$('orderSearch').value='';}
@@ -225,32 +225,29 @@
     const lines=priceSeriesLines();
     // Shared price axis = union of the depth window and the selected history's price extent, so the
     // real depth profile and the price line share one scale (zoom in for depth detail on long ranges).
-    let priceRng;
-    if(livePriceRange){priceRng=[livePriceRange[0],livePriceRange[1]];}   // persist the user's zoom across polls
+    // The Uniswap mid stays centered: the window is [center ± half]. A user zoom sets `half`
+    // (livePriceHalf); otherwise `half` auto-covers the depth window and the history, symmetrically.
+    const center=liveCenter(C.ref);
+    let half;
+    if(livePriceHalf){half=livePriceHalf;}
     else{
       const hp=lines.flatMap(l=>l.p).filter(Number.isFinite);
       const q=[C.bid,C.ask,C.ref].filter(v=>v!=null&&v>0);
-      let plo=C.bounds?C.bounds[0]:(q.length?Math.min(...q)*0.97:C.ref*0.95),phi=C.bounds?C.bounds[1]:(q.length?Math.max(...q)*1.03:C.ref*1.05);
-      if(hp.length){plo=Math.min(plo,Math.min(...hp));phi=Math.max(phi,Math.max(...hp));}
-      if(!(phi>plo)){plo=C.ref*0.98;phi=C.ref*1.02;}
-      const ppad=Math.max((phi-plo)*0.04,C.ref*0.002);plo-=ppad;phi+=ppad;
-      priceRng=[plo,phi];
+      let lo=C.bounds?C.bounds[0]:(q.length?Math.min(...q)*0.97:C.ref*0.95),hi=C.bounds?C.bounds[1]:(q.length?Math.max(...q)*1.03:C.ref*1.05);
+      if(hp.length){lo=Math.min(lo,Math.min(...hp));hi=Math.max(hi,Math.max(...hp));}
+      half=Math.max(Math.abs(center-lo),Math.abs(hi-center),center*0.004)*1.04;
     }
+    const priceRng=[center-half,center+half];
+    const times=lines.flatMap(l=>l.t),tmin=times.length?Math.min(...times):null,tmax=times.length?Math.max(...times):null;
     const rawMax=visibleDepthMax(C.traces,priceRng,C.logFloor);
     const upper=((C.log?Math.log10(1+rawMax/C.logFloor):rawMax)*1.08)||1;
     const ticks=volumeTicks(rawMax,C.log,C.logFloor,C.base);
-    // Reference + AMM markers as lines across the whole plot at their price level.
+    // Reference marker only (AMM lines intentionally omitted here — the live price lines carry the mid).
     const priceLine=(pos,style)=>horizontal
       ?{type:'line',yref:'y',y0:pos,y1:pos,xref:'paper',x0:0,x1:1,...style}
       :{type:'line',xref:'x',x0:pos,x1:pos,yref:'paper',y0:0,y1:1,...style};
     const shapes=[];
     if(C.hasReference&&C.ref>=priceRng[0]&&C.ref<=priceRng[1])shapes.push(priceLine(C.ref,{line:{color:'#8d9db8',width:1,dash:'dash'}}));
-    if(C.amm){
-      shapes.push(horizontal
-        ?{name:'amm-fee-band',type:'rect',yref:'y',y0:C.amm.bid,y1:C.amm.ask,xref:'paper',x0:0,x1:1,fillcolor:'rgba(213,191,138,0.08)',line:{width:0},layer:'below'}
-        :{name:'amm-fee-band',type:'rect',xref:'x',x0:C.amm.bid,x1:C.amm.ask,yref:'paper',y0:0,y1:1,fillcolor:'rgba(213,191,138,0.08)',line:{width:0},layer:'below'});
-      for(const [pos,dash,width] of [[C.amm.bid,'dot',1],[C.amm.ask,'dot',1],[C.amm.mid,'solid',1.5]])shapes.push(priceLine(pos,{line:{color:'#d5bf8a',width,dash}}));
-    }
     // ONE plot, shared PRICE axis, two value axes overlaid in the same box: time + order-book depth.
     // Depth keeps its price coordinate on the shared axis; the price-history line is price-over-time.
     const depth=C.traces.map(t=>horizontal
@@ -266,9 +263,12 @@
     // Horizontal: price on y; time on the bottom x; depth on a top x, reversed so 0 depth is at the
     // "now" (right) edge and the book grows back in price. Vertical: price on x; time on the left y
     // (now at the bottom, reversed); depth on the right y. The two value axes overlay the same box.
+    // Pin the time axis to the data so "now" sits exactly on the price axis (no autorange padding):
+    // horizontal → now at the right edge [tmin,tmax]; vertical → now at the bottom edge [tmax,tmin].
+    const tOk=tmax!=null&&tmax>tmin,tRangeH=tOk?{range:[tmin,tmax],autorange:false}:{},tRangeV=tOk?{range:[tmax,tmin],autorange:false}:{autorange:'reversed'};
     const layout=horizontal
-      ?{yaxis:{...priceAx,domain:[0,1],anchor:'x'},xaxis:{...timeAx,domain:[0,1],anchor:'y',title:{text:'time →',font:{size:11}}},xaxis2:{...volAx,domain:[0,1],anchor:'y',overlaying:'x',side:'top',range:[upper,0]}}
-      :{xaxis:{...priceAx,domain:[0,1],anchor:'y'},yaxis:{...timeAx,domain:[0,1],anchor:'x',autorange:'reversed',title:{text:'time · now ↓',font:{size:11}}},yaxis2:{...volAx,domain:[0,1],anchor:'x',overlaying:'y',side:'right',range:[0,upper]}};
+      ?{yaxis:{...priceAx,domain:[0,1],anchor:'x'},xaxis:{...timeAx,...tRangeH,domain:[0,1],anchor:'y',title:{text:'time →',font:{size:11}}},xaxis2:{...volAx,domain:[0,1],anchor:'y',overlaying:'x',side:'top',range:[upper,0]}}
+      :{xaxis:{...priceAx,domain:[0,1],anchor:'y'},yaxis:{...timeAx,...tRangeV,domain:[0,1],anchor:'x',title:{text:'time · now ↓',font:{size:11}}},yaxis2:{...volAx,domain:[0,1],anchor:'x',overlaying:'y',side:'right',range:[0,upper]}};
     const plotted=Plotly.react('chart',[...depth,...price],{paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:chartHeight(),margin:{l:mobile?55:70,r:22,t:34,b:48},legend:{orientation:'h',x:0,y:1.08,font:{size:11},tracegroupgap:12},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11},namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-eth-live'}});
     updateVisibleCount(priceRng);
     Promise.resolve(plotted).then(()=>bindChartHandlers($('chart')));
@@ -282,19 +282,17 @@
   }
   function startPricePoll(){if(pricePollTimer)return;pollPrice();pricePollTimer=setInterval(pollPrice,1500);}
   function stopPricePoll(){if(pricePollTimer){clearInterval(pricePollTimer);pricePollTimer=null;}}
-  // Live views: only the shared PRICE axis is user-zoomable. Capture the user's price range so the
-  // periodic re-render keeps it (instead of snapping back), and rescale the depth axis to the depth
-  // visible in that window — so the depth magnitude axis stays consistent at every zoom level.
+  // Live views: only the shared PRICE axis is user-zoomable. A zoom just sets the half-width of the
+  // window; renderLive keeps it centered on the current Uniswap mid and rescales the depth axis to
+  // that window, so the mid stays centered and the depth axis is consistent at every zoom level.
+  function liveCenter(ref){const l=priceData&&priceData.latest;const m=l&&(Number.isFinite(l.onchain)?l.onchain:Number.isFinite(l.cex)?l.cex:null);return m||ref;}
   function handleLiveZoom(chart,event){
-    const horizontal=viewMode==='htime',pk=horizontal?'yaxis':'xaxis',dk=horizontal?'xaxis2':'yaxis2';
-    if(event[pk+'.autorange']){livePriceRange=null;renderLive();return;}   // double-click → back to auto
-    if(event[pk+'.range[0]']!=null)livePriceRange=[Number(event[pk+'.range[0]']),Number(event[pk+'.range[1]'])];
-    else if(Array.isArray(event[pk+'.range']))livePriceRange=[Number(event[pk+'.range'][0]),Number(event[pk+'.range'][1])];
+    const pk=viewMode==='htime'?'yaxis':'xaxis';
+    if(event[pk+'.autorange'])livePriceHalf=null;                          // double-click → back to auto
+    else if(event[pk+'.range[0]']!=null)livePriceHalf=Math.abs(Number(event[pk+'.range[1]'])-Number(event[pk+'.range[0]']))/2;
+    else if(Array.isArray(event[pk+'.range']))livePriceHalf=Math.abs(Number(event[pk+'.range'][1])-Number(event[pk+'.range'][0]))/2;
     else return;
-    const prices=chart.data.filter(t=>t.customdata),meta=prices[0]?.meta||{unit:1},unit=meta.unit||1;
-    const rng=livePriceRange||chart._fullLayout?.[pk]?.range,max=visibleDepthMax(chart.data,rng,unit,horizontal?'y':'x');
-    const upper=((meta.compressed?Math.log10(1+max/unit):max)*1.08)||1,ticks=volumeTicks(max,meta.compressed,unit,meta.base);
-    yClamp=true;Promise.resolve(Plotly.relayout(chart,{[dk+'.range']:horizontal?[upper,0]:[0,upper],[dk+'.tickvals']:ticks.tickvals,[dk+'.ticktext']:ticks.ticktext})).finally(()=>{yClamp=false;});
+    cancelAnimationFrame(liveZoomRAF);liveZoomRAF=requestAnimationFrame(()=>{if(viewMode!=='depth'&&livePair())renderLive();});
   }
   function renderCommon(){
     const mode=current(),rows=mode.normalized_orders.filter(r=>$('market').value==='all'||r.quote_token===$('market').value),base=$('depth').value==='base',log=$('volumeScale').value==='log',twaps=renderTwaps(),hasReference=pair().reference_available!==false,ref=hasReference?Number(pair().reference_usdc_equivalent):(twaps.length?Number(twaps[0].normalized_price):1);
@@ -569,14 +567,14 @@
     document.querySelector('main').addEventListener('click',event=>{if(transitioning&&event.target!==sel){event.preventDefault();event.stopImmediatePropagation();}},true);
     $('pair').title='Funded order count and buy/sell volume (USDC-equivalent) for each asset’s default quote view. Buy/Sell include remaining scheduled TWAP flow on their side; the TWAPs column is the separate schedule count.';
     $('pair').addEventListener('change',selectPair);bindTokenPicker();
-    if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;livePriceRange=null;if($('priceRangeFilter'))$('priceRangeFilter').hidden=viewMode==='depth';if(viewMode==='depth')stopPricePoll();else startPricePoll();render();});
-    if($('priceRange'))$('priceRange').addEventListener('change',()=>{priceRange=$('priceRange').value;livePriceRange=null;if(viewMode!=='depth')pollPrice();});
-    $('market').addEventListener('change',()=>{livePriceRange=null;resetSelection();render();updateURL();});
+    if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;livePriceHalf=null;if($('priceRangeFilter'))$('priceRangeFilter').hidden=viewMode==='depth';if(viewMode==='depth')stopPricePoll();else startPricePoll();render();});
+    if($('priceRange'))$('priceRange').addEventListener('change',()=>{priceRange=$('priceRange').value;livePriceHalf=null;if(viewMode!=='depth')pollPrice();});
+    $('market').addEventListener('change',()=>{livePriceHalf=null;resetSelection();render();updateURL();});
     $('showUnfunded').addEventListener('change',()=>{bookView=null;highlightOrder(null);renderTable();});
     $('orderSearch').addEventListener('input',()=>{bookView=null;renderTable();});
     $('twapSelect').addEventListener('change',()=>{if($('twapSelect').value)showTwap($('twapSelect').value);});
     $('closeDetail').addEventListener('click',()=>{selectedTwap=null;$('twapSelect').value='';CowProTakeUI.clearOrder();$('orderDetail').hidden=true;selectedUid=null;});
-    for(const id of ['depth','volumeScale','scale','window','nominal','dust','amm','twaps'])$(id).addEventListener('change',()=>{if(id==='window'||id==='scale')userViewport=null;if(id==='window'||id==='depth'||id==='volumeScale')livePriceRange=null;render({preserveViewport:id==='amm'});});
+    for(const id of ['depth','volumeScale','scale','window','nominal','dust','amm','twaps'])$(id).addEventListener('change',()=>{if(id==='window'||id==='scale')userViewport=null;if(id==='window'||id==='depth'||id==='volumeScale')livePriceHalf=null;render({preserveViewport:id==='amm'});});
     $('json').addEventListener('click',()=>download('cowpro-pair-limit-funding.json','application/json',JSON.stringify(data,null,2)));$('svg').addEventListener('click',()=>Plotly.downloadImage('chart',{format:'svg',filename:'cowpro-pair-limit-depth'}));$('csv').addEventListener('click',()=>{const fields=['uid','owner','side','base_token','quote_symbol','kind','normalized_price','remaining_sell_atoms','remaining_buy_atoms','allocated_sell_atoms','allocated_base_atoms','allocated_quote_atoms','nominal_actual_base_atoms','allocated_actual_base_atoms','base_conversion','funding_status'];const cell=v=>{let s=String(v??'');if(/^[=+\-@\t\r]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"';};download('cowpro-pair-limit-orders.csv','text/csv',[fields,...latestRows.map(r=>fields.map(k=>r[k]))].map(r=>r.map(cell).join(',')).join('\r\n'));});let resizeTimer;window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if($('chart').data){const mobile=window.innerWidth<600,ref=Number(pair().reference_usdc_equivalent),annotations=($('chart').layout.annotations||[]).map(a=>a.text?.startsWith('Reference ')?{...a,xref:mobile?'paper':'x',x:mobile?1:($('scale').value==='log'?Math.log10(ref):ref),y:mobile?.98:1.02}:a);Plotly.relayout('chart',{'xaxis.nticks':mobile?3:8,height:chartHeight(),'margin.l':mobile?55:70,annotations});}},150);});
     await loadNetwork(false);await pollSnapshot();setInterval(pollSnapshot,5000);setInterval(updateTwapTimes,30000);
   }
