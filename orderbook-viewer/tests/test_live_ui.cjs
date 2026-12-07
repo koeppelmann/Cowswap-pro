@@ -518,7 +518,7 @@ test('24h view plots fills across full 24h window, extends ETH/USD to latest liv
   assert.deepEqual([...buyDots.marker.opacity], [1, 0.24, 1]);
   // 12h-old fill tooltip omits unavailable Uniswap mid, shows side-aware CEX comparison, and has no duplicate token name
   const tip12h = buyDots.customdata[0][0];
-  assert.match(tip12h, /Buy \$80k ETH.*with USDC/);
+  assert.match(tip12h, /Bought 40 ETH.*with 80k USDC/);
   assert.doesNotMatch(tip12h, /than Uni/);
   assert.match(tip12h, /2 bps worse.*than CEX/);
   assert.equal(buyDots.customdata[0][6], '0x12h_in');
@@ -559,20 +559,36 @@ test('multi-token live views support WBTC/COW/LINK with per-token fetches, adapt
   await pWbtc;
   assert.equal(h.api.getState().priceData, null);
 
-  // Render COW 24h view with sub-$1 settlement -> verifies COW/USD series + adaptive precision
+  // Render COW 24h view with sub-$1 USDC + WETH settlements -> verifies COW/USD series, adaptive precision, and token amounts
   h.api.setState({
     histData: {d1: [[now - 3600_000, 0.0850], [now, 0.0856]]},
-    settleData: {trades: [{t: now - 1800_000, side: 'buy', exec: 0.0855, limit: 0.0861, vol: 5000, quote: 'USDC', uid: '0xc0w', solver: 'Rizzolver'}]},
+    settleData: {trades: [
+      {t: now - 1800_000, side: 'buy', exec: 0.0855, limit: 0.0861, vol: 5000, quote: 'USDC', uid: '0xc0w', solver: 'Rizzolver'},
+      {t: now - 900_000, side: 'buy', exec: 0.082546, limit: 0.083136, vol: 14316, quote: 'WETH', quoteUsd: 1431.62, uid: '0xc0w_eth', solver: 'Rizzolver'},
+      {t: now - 700_000, side: 'buy', exec: 0.1, limit: 0.1, vol: 20000, quote: 'USDC', uid: '0xc0w_200k', solver: 'Rizzolver'},
+      {t: now - 650_000, side: 'buy', exec: 1, limit: 1, vol: 100, quote: 'USDC', uid: '0xc0w_100', solver: 'Rizzolver'},
+      {t: now - 600_000, side: 'sell', exec: 0.0844, limit: 0.0836, vol: 2126, quote: 'frxUSD', uid: '0xc0w_sell', solver: 'Quasi'},
+    ]},
   });
   h.api.renderLive();
   const chart = h.context.document.getElementById('chart');
   assert.ok(chart.data.some(t => t.name === 'COW/USD'));
   const buyDots = chart.data.find(t => t.name === 'Buy fills');
-  const cowTip = buyDots.customdata[0][0];
-  assert.match(cowTip, /Buy \$5\.0k COW.*with USDC/);
-  assert.match(cowTip, /Filled <b>\$0\.0855/); // NOT rounded to $0.09!
-  assert.doesNotMatch(cowTip, /COW.*COW/);     // No duplicate token name!
-  assert.equal(buyDots.customdata[0][6], '0xc0w');
+  const cowUsdc = buyDots.customdata.find(c => c[6] === '0xc0w');
+  const cowWeth = buyDots.customdata.find(c => c[6] === '0xc0w_eth');
+  const cow200k = buyDots.customdata.find(c => c[6] === '0xc0w_200k');
+  const cow100 = buyDots.customdata.find(c => c[6] === '0xc0w_100');
+  assert.ok(cowUsdc && cowWeth && cow200k && cow100);
+  assert.match(cowUsdc[0], /Bought 58\.5k COW.*with 5k USDC/);
+  assert.match(cowUsdc[0], /Filled <b>\$0\.0855/); // NOT rounded to $0.09!
+  assert.doesNotMatch(cowUsdc[0], /COW.*COW/);     // No duplicate token name!
+  assert.match(cowWeth[0], /Bought 173k COW.*with 10 WETH.*\(\$14k\)/);
+  assert.match(cowWeth[0], /limit \$0\.08314.*71 bps better/);
+  // Integer trailing zeros must NOT be stripped ("200k" not "2k", "100" not "1")
+  assert.match(cow200k[0], /Bought 200k COW.*with 20k USDC/);
+  assert.match(cow100[0], /Bought 100 COW.*with 100 USDC/);
+  const sellDots = chart.data.find(t => t.name === 'Sell fills');
+  assert.match(sellDots.customdata[0][0], /Sold 25\.2k COW.*for 2\.1k frxUSD/);
 
   // Non-live token returns false
   h.context.document.getElementById('pair').value = 'obscure';
