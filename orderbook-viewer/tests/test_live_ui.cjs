@@ -92,6 +92,7 @@ function harness() {
       if ('viewMode' in s) viewMode = s.viewMode;
       if ('priceRange' in s) priceRange = s.priceRange;
       if ('priceData' in s) priceData = s.priceData;
+      if ('histData' in s) histData = s.histData;
       if ('settleData' in s) settleData = s.settleData;
       if ('hoverActive' in s) hoverActive = s.hoverActive;
       if ('fillColor' in s) fillColor = s.fillColor;
@@ -468,4 +469,56 @@ test('ensureBandPanel and ensureFillsPopover mount inside fullscreenElement or .
   h.api.ensureFillsPopover();
   assert.equal(panel.parentElement, fsEl);
   assert.equal(fillsPop.parentElement, fsEl);
+});
+
+test('24h view plots fills across full 24h window, extends ETH/USD to latest live price, and matches CEX band/bps against 5m klines', () => {
+  const h = harness();
+  const now = 2_000_000_000_000;
+  const t12h = now - 12 * 3600_000;
+  const t24h = now - 24 * 3600_000;
+  const ethBook = {pairs: [{id: 'eth', base_symbol: 'ETH', modes: {enriched: {normalized_orders: []}}}], metadata: {}};
+  h.nodes.set('pair', Object.assign(h.context.document.getElementById('pair'), {value: 'eth'}));
+  h.api.setState({
+    NET: mainnet, data: ethBook, viewMode: 'htime', priceRange: '24h', cexBandBps: 5, fillColor: 'side', fillTop: 10,
+    priceData: {
+      as_of: now,
+      cex: [{t: now - 60_000, p: 2100}, {t: now, p: 2105}],
+      onchain: [{t: now - 60_000, p: 2100}],
+      latest: {cex: 2105, onchain: 2100, t: now},
+    },
+    histData: {
+      d1: [[t24h, 1950], [t12h, 2000], [now - 5 * 60_000, 2100]], // ends 5m before now
+    },
+    settleData: {
+      backfilling: true,
+      trades: [
+        // 12h-old fill executed at 2000.4 (2 bps vs 2000 kline -> IN band! Would be -474 bps if wrongly compared to 1h CEX 2100!)
+        {t: t12h + 60_000, side: 'buy', exec: 2000.4, limit: 2015, vol: 80_000, quote: 'USDC', uid: '0x12h_in', solver: 'Rizzolver'},
+        // 12h-old fill executed at 2010.0 (50 bps vs 2000 kline -> OUT of band)
+        {t: t12h + 120_000, side: 'buy', exec: 2010.0, limit: 2020, vol: 60_000, quote: 'USDC', uid: '0x12h_out', solver: 'Dfusion'},
+        // Very recent fill after last 5m kline (2m ago) -> must NOT be clipped!
+        {t: now - 120_000, side: 'buy', exec: 2101.0, limit: 2110, vol: 40_000, quote: 'USDC', uid: '0xrecent', solver: 'Rizzolver'},
+      ],
+    },
+  });
+  h.api.renderLive();
+  const chart = h.context.document.getElementById('chart');
+  // ETH/USD line extended to latest live timestamp
+  const ethLine = chart.data.find(t => t.name === 'ETH/USD');
+  assert.ok(ethLine);
+  assert.equal(ethLine.x.at(-1), now);
+  assert.equal(ethLine.y.at(-1), 2105);
+  // All 3 fills (including 12h-old and post-kline recent fill) are plotted!
+  const buyDots = chart.data.find(t => t.name === 'Buy fills');
+  assert.ok(buyDots);
+  assert.equal(buyDots.x.length, 3);
+  // 12h_in (80k) -> in-band (1), 12h_out (60k) -> out-of-band (0.24), recent (40k) -> in-band (1)
+  assert.deepEqual([...buyDots.marker.opacity], [1, 0.24, 1]);
+  // 12h-old fill tooltip shows honest '—' for vs Uniswap mid (not stale 1h diff) and '+2 bps' vs CEX kline
+  assert.equal(buyDots.customdata[0][7], '—');
+  assert.equal(buyDots.customdata[0][8], '+2 bps');
+  // Recent fill (within 2m of 1h onchain feed) still gets real vs Uniswap mid
+  assert.notEqual(buyDots.customdata[2][7], '—');
+  // Backfilling indicator shown cleanly in popover stats
+  assert.match(h.context.document.getElementById('liveFillStats').textContent, /loading 24h/);
 });

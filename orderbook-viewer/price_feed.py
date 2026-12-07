@@ -56,10 +56,15 @@ WETH_ADDR = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
 STABLES = {'0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48': ('USDC', 6),
            '0xdac17f958d2ee523a2206206994597c13d831ec7': ('USDT', 6),
            '0x6b175474e89094c44da98b954eedeac495271d0f': ('DAI', 18)}
-SETTLE_EVERY = 15.0      # scan for new settlements every ~15s
-SETTLE_LOOKBACK = 320    # blocks (~1h) scanned on first run
-SETTLE_CHUNK = 120       # eth_getLogs block window per request
-SETTLE_MAX_AGE = 3600_000  # keep ~1h of settlements (ms)
+SETTLE_EVERY = 15.0              # steady-state scan for new settlements every ~15s
+SETTLE_BACKFILL_EVERY = 2.0      # shorter cadence while backfilling older 24h history
+SETTLE_LOOKBACK_FAST = 320       # blocks (~1h) scanned immediately on first run
+SETTLE_LOOKBACK_24H = 7200       # blocks (~24h at 12s/block) for full 24h fill view
+SETTLE_LOOKBACK = SETTLE_LOOKBACK_24H
+SETTLE_CHUNK = 120               # eth_getLogs block window per request
+SETTLE_BACKFILL_CHUNKS = 8       # backward chunks (~960 blocks ≈ 3.2h) per backfill tick
+SETTLE_MAX_AGE = 24 * 3600_000   # keep 24h of settlements (ms)
+SETTLE_LIMIT_BATCH = 40          # signed-limit lookups per tick (largest volume first)
 
 
 def _opener():
@@ -270,6 +275,150 @@ def _poll_uni_once(rpc, last_block):
     return {'t': block_ts_ms, 'p': mid, 'block': block}, block, block
 
 
+def _scan_settlement_chunks(rpc, frm, to, settles, seen, by_uid, block_ts, latest_blk, latest_ts_ms):
+    """Scan [frm, to] forward in SETTLE_CHUNK slices. Returns (ok, last_completed_blk)."""
+    blk, last_ok = frm, frm - 1
+    new_trades = []
+    while blk <= to:
+        c_to = min(blk + SETTLE_CHUNK - 1, to)
+        try:
+            logs = _settlement_logs(rpc, blk, c_to, [[TRADE_TOPIC, SETTLE_TOPIC]])
+        except Exception:
+            _finalize_new_trades(rpc, new_trades, settles, by_uid, block_ts, latest_blk, latest_ts_ms)
+            return False, last_ok
+        _ingest_logs(logs, new_trades, seen, by_uid, block_ts)
+        last_ok = c_to
+        blk = c_to + 1
+    _finalize_new_trades(rpc, new_trades, settles, by_uid, block_ts, latest_blk, latest_ts_ms)
+    return True, last_ok
+
+
+def _ingest_logs(logs, new_trades, seen, by_uid, block_ts):
+    solver_of = {lg['transactionHash']: '0x' + lg['topics'][1][-40:].lower()
+                 for lg in logs if lg.get('topics') and lg['topics'][0] == SETTLE_TOPIC}
+    for lg in logs:
+        if not lg.get('topics') or lg['topics'][0] != TRADE_TOPIC:
+            continue
+        t = _decode_trade(lg)
+        if not t:
+            continue
+        if lg.get('blockTimestamp') and t['blk'] not in block_ts:
+            try:
+                block_ts[t['blk']] = int(lg['blockTimestamp'], 16) * 1000
+            except Exception:
+                pass
+        if t['uid'] in seen:                                  # reloaded/known -> backfill solver & blk only
+            ex = by_uid.get(t['uid'])
+            if ex:
+                if not ex.get('solverAddr'):
+                    ex['solverAddr'] = solver_of.get(lg['transactionHash'])
+                if not ex.get('blk'):
+                    ex['blk'] = t['blk']
+            continue
+        seen.add(t['uid'])
+        t['solverAddr'] = solver_of.get(lg['transactionHash'])
+        new_trades.append(t)
+
+
+def _finalize_new_trades(rpc, new_trades, settles, by_uid, block_ts, latest_blk, latest_ts_ms):
+    if not new_trades:
+        return
+    missing_blks = sorted({t['blk'] for t in new_trades if t['blk'] not in block_ts})
+    if missing_blks:
+        with ThreadPoolExecutor(max_workers=min(6, len(missing_blks))) as pool:
+            futs = {pool.submit(_block_time_ms, rpc, b): b for b in missing_blks}
+            for fut, b in futs.items():
+                try:
+                    ts = fut.result()
+                    block_ts[b] = ts if ts > 0 else latest_ts_ms - max(0, latest_blk - b) * 12_000
+                except Exception:
+                    block_ts[b] = latest_ts_ms - max(0, latest_blk - b) * 12_000
+    for t in new_trades:
+        t['t'] = block_ts[t['blk']]
+        settles.append(t)
+        by_uid[t['uid']] = t
+
+
+def _backfill_limits(settles, batch=SETTLE_LIMIT_BATCH):
+    """Fetch signed limit prices for missing trades, prioritizing largest trade volume first."""
+    missing = sorted([x for x in settles if 'limit' not in x], key=lambda x: -(x.get('vol') or 0))[:batch]
+    if not missing:
+        return
+    with ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
+        futs = {pool.submit(_order_limit, t['uid'], t['side'], t.get('dec', 6)): t for t in missing}
+        for fut, t in futs.items():
+            try:
+                t['limit'] = fut.result()
+            except Exception:
+                t['limit'] = None
+
+
+def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_state, solver_names, settle_out):
+    """Advance live head scan + progressive 24h backward backfill, enrich limits, prune, and write JSON.
+    Returns True while historical backfill or limit enrichment still has work pending."""
+    target_earliest = max(1, latest - SETTLE_LOOKBACK_24H)
+    # 1. Head scan: always capture the latest ~1h (or delta since last) immediately so live view never waits.
+    if not scan_state.get('last'):
+        head_from = max(target_earliest, latest - SETTLE_LOOKBACK_FAST)
+        ok, last_ok = _scan_settlement_chunks(rpc, head_from, latest, settles, seen, by_uid, block_ts, latest, now)
+        if last_ok >= head_from:
+            scan_state['last'] = latest if ok else last_ok
+            if not scan_state.get('earliest') or scan_state['earliest'] > head_from:
+                scan_state['earliest'] = head_from
+    elif latest > scan_state['last']:
+        head_from = max(target_earliest, scan_state['last'] + 1)
+        ok, last_ok = _scan_settlement_chunks(rpc, head_from, latest, settles, seen, by_uid, block_ts, latest, now)
+        if last_ok >= head_from:
+            scan_state['last'] = latest if ok else last_ok
+
+    # 2. Progressive backward backfill toward 24h (bounded chunks per tick to keep RPC gentle and UI responsive).
+    earliest = scan_state.get('earliest') or 0
+    if earliest > target_earliest:
+        new_trades = []
+        for _ in range(SETTLE_BACKFILL_CHUNKS):
+            if earliest <= target_earliest:
+                break
+            c_to = earliest - 1
+            c_frm = max(target_earliest, c_to - SETTLE_CHUNK + 1)
+            try:
+                logs = _settlement_logs(rpc, c_frm, c_to, [[TRADE_TOPIC, SETTLE_TOPIC]])
+            except Exception:
+                break
+            _ingest_logs(logs, new_trades, seen, by_uid, block_ts)
+            earliest = c_frm
+        _finalize_new_trades(rpc, new_trades, settles, by_uid, block_ts, latest, now)
+        scan_state['earliest'] = earliest
+
+    # 3. Enrich signed limits (largest trades first), prune to 24h, sort chronologically, atomic write.
+    _backfill_limits(settles)
+    cutoff = now - SETTLE_MAX_AGE
+    settles[:] = [t for t in settles if t.get('t', now) >= cutoff]
+    settles.sort(key=lambda x: (x.get('t', 0), x.get('uid', '')))
+    liveuids = {t['uid'] for t in settles}
+    seen.intersection_update(liveuids)
+    for u in [u for u in by_uid if u not in liveuids]:
+        del by_uid[u]
+    live = {t['blk'] for t in settles if 'blk' in t}
+    for k in [k for k in block_ts if k not in live]:
+        del block_ts[k]
+    sname = lambda t: solver_names.get((t.get('solverAddr') or '').lower()) if t.get('solverAddr') else None
+    backfilling = (scan_state.get('earliest') or latest) > target_earliest
+    body = json.dumps({
+        'as_of': now, 'pair': 'ETH/USD', 'source': 'CoW GPv2 settlements',
+        'window_ms': SETTLE_MAX_AGE,
+        'from_block': scan_state.get('earliest') or None,
+        'to_block': scan_state.get('last') or None,
+        'backfilling': backfilling,
+        'trades': [{'t': t['t'], 'side': t['side'], 'exec': t['exec'],
+                    'limit': t.get('limit'), 'vol': t['vol'], 'quote': t['quote'],
+                    'uid': t['uid'], 'solver': sname(t), 'solverAddr': t.get('solverAddr'),
+                    **({'blk': t['blk']} if t.get('blk') else {})}
+                   for t in settles if 't' in t],
+    }, separators=(',', ':')).encode()
+    _atomic_write(settle_out, body)
+    return backfilling or any('limit' not in x for x in settles)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--public', type=Path, required=True)
@@ -288,11 +437,11 @@ def main():
     latest_seen_block = [0]
     dirty = [False]
     hist = {}
-    settles = []           # [{t,side,exec,limit,vol,quote,uid,dec,solverAddr}], newest kept ~1h
+    settles = []           # [{t,side,exec,limit,vol,quote,uid,dec,solverAddr,blk}], kept 24h
     seen = set()           # order uids already captured
     by_uid = {}            # uid -> trade dict (so a re-scan can backfill the solver on reloaded trades)
     block_ts = {}          # block number -> ms
-    scan_state = {'last': 0}
+    scan_state = {'last': 0, 'earliest': 0}
     solver_names = {}      # solver address (lowercase) -> display name (from the CoW CMS)
     # Reload prior history so a restart never starts the chart blank.
     if out.exists():
@@ -311,7 +460,12 @@ def main():
             pass
     if settle_out.exists():
         try:
-            for t in json.loads(settle_out.read_bytes()).get('trades', []):
+            prior_s = json.loads(settle_out.read_bytes())
+            if isinstance(prior_s.get('from_block'), int) and prior_s['from_block'] > 0:
+                scan_state['earliest'] = prior_s['from_block']
+            if isinstance(prior_s.get('to_block'), int) and prior_s['to_block'] > 0:
+                scan_state['last'] = prior_s['to_block']
+            for t in prior_s.get('trades', []):
                 if t.get('uid') and t['uid'] not in seen:
                     seen.add(t['uid'])
                     dec = 18 if t.get('quote') == 'DAI' else 6
@@ -320,58 +474,7 @@ def main():
             pass
 
     def write_settlements(now, latest):
-        frm = scan_state['last'] + 1 if scan_state['last'] else max(1, latest - SETTLE_LOOKBACK)
-        blk, failed = min(frm, latest), False
-        while blk <= latest:
-            to = min(blk + SETTLE_CHUNK - 1, latest)
-            try:
-                logs = _settlement_logs(rpc, blk, to, [[TRADE_TOPIC, SETTLE_TOPIC]])
-            except Exception:
-                failed = True
-                break
-            solver_of = {lg['transactionHash']: '0x' + lg['topics'][1][-40:].lower()
-                         for lg in logs if lg.get('topics') and lg['topics'][0] == SETTLE_TOPIC}
-            for lg in logs:
-                if not lg.get('topics') or lg['topics'][0] != TRADE_TOPIC:
-                    continue
-                t = _decode_trade(lg)
-                if not t:
-                    continue
-                if t['uid'] in seen:                                  # reloaded/known -> backfill solver only
-                    ex = by_uid.get(t['uid'])
-                    if ex and not ex.get('solverAddr'):
-                        ex['solverAddr'] = solver_of.get(lg['transactionHash'])
-                    continue
-                seen.add(t['uid'])
-                if t['blk'] not in block_ts:
-                    try:
-                        block_ts[t['blk']] = _block_time_ms(rpc, t['blk'])
-                    except Exception:
-                        block_ts[t['blk']] = now
-                t['t'] = block_ts[t['blk']]
-                t['solverAddr'] = solver_of.get(lg['transactionHash'])
-                settles.append(t); by_uid[t['uid']] = t
-            blk = to + 1
-        scan_state['last'] = (blk - 1) if failed else latest   # retry a failed range next cycle
-        for t in [x for x in settles if 'limit' not in x][:25]:
-            t['limit'] = _order_limit(t['uid'], t['side'], t.get('dec', 6))
-        cutoff = now - SETTLE_MAX_AGE
-        settles[:] = [t for t in settles if t.get('t', now) >= cutoff]
-        liveuids = {t['uid'] for t in settles}
-        seen.intersection_update(liveuids)
-        for u in [u for u in by_uid if u not in liveuids]:
-            del by_uid[u]
-        live = {t['blk'] for t in settles if 'blk' in t}
-        for k in [k for k in block_ts if k not in live]:
-            del block_ts[k]
-        sname = lambda t: solver_names.get((t.get('solverAddr') or '').lower()) if t.get('solverAddr') else None
-        body = json.dumps({'as_of': now, 'pair': 'ETH/USD', 'source': 'CoW GPv2 settlements',
-                           'trades': [{'t': t['t'], 'side': t['side'], 'exec': t['exec'],
-                                       'limit': t.get('limit'), 'vol': t['vol'], 'quote': t['quote'],
-                                       'uid': t['uid'], 'solver': sname(t), 'solverAddr': t.get('solverAddr')}
-                                      for t in settles if 't' in t]},
-                          separators=(',', ':')).encode()
-        _atomic_write(settle_out, body)
+        return step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_state, solver_names, settle_out)
 
     def hist_worker():
         while True:
@@ -415,16 +518,17 @@ def main():
                 except Exception:
                     pass
                 last_solvers = time.time()
+            catching_up = False
             try:
                 with lock:
                     blk = latest_seen_block[0]
                 if not blk:
                     blk, _, _ = _latest_block(rpc)
                 if blk:
-                    write_settlements(int(time.time() * 1000), blk)
+                    catching_up = bool(write_settlements(int(time.time() * 1000), blk))
             except Exception:
                 pass
-            time.sleep(SETTLE_EVERY)
+            time.sleep(SETTLE_BACKFILL_EVERY if catching_up else SETTLE_EVERY)
 
     threading.Thread(target=hist_worker, name='price-hist', daemon=True).start()
     if rpc:
