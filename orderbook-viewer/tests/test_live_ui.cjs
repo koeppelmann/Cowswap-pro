@@ -516,11 +516,16 @@ test('24h view plots fills across full 24h window, extends ETH/USD to latest liv
   assert.equal(buyDots.x.length, 3);
   // 12h_in (80k) -> in-band (1), 12h_out (60k) -> out-of-band (0.24), recent (40k) -> in-band (1)
   assert.deepEqual([...buyDots.marker.opacity], [1, 0.24, 1]);
-  // 12h-old fill tooltip shows honest '—' for vs Uniswap mid (not stale 1h diff) and '+2 bps' vs CEX kline
-  assert.equal(buyDots.customdata[0][7], '—');
-  assert.equal(buyDots.customdata[0][8], '+2 bps');
-  // Recent fill (within 2m of 1h onchain feed) still gets real vs Uniswap mid
-  assert.notEqual(buyDots.customdata[2][7], '—');
+  // 12h-old fill tooltip omits unavailable Uniswap mid, shows side-aware CEX comparison, and has no duplicate token name
+  const tip12h = buyDots.customdata[0][0];
+  assert.match(tip12h, /Buy \$80k ETH.*with USDC/);
+  assert.doesNotMatch(tip12h, /than Uni/);
+  assert.match(tip12h, /2 bps worse.*than CEX/);
+  assert.equal(buyDots.customdata[0][6], '0x12h_in');
+  // Recent fill (within 2m of 1h onchain feed) includes both CEX and Uni benchmarks
+  const tipRecent = buyDots.customdata[2][0];
+  assert.match(tipRecent, /than Uni/);
+  assert.match(tipRecent, /than CEX/);
   // Backfilling indicator shown cleanly in popover stats
   assert.match(h.context.document.getElementById('liveFillStats').textContent, /loading 24h/);
 });
@@ -563,8 +568,11 @@ test('multi-token live views support WBTC/COW/LINK with per-token fetches, adapt
   const chart = h.context.document.getElementById('chart');
   assert.ok(chart.data.some(t => t.name === 'COW/USD'));
   const buyDots = chart.data.find(t => t.name === 'Buy fills');
-  assert.equal(buyDots.customdata[0][0], 'Buy COW');
-  assert.match(buyDots.customdata[0][2], /\$0\.0855/); // NOT rounded to $0.09!
+  const cowTip = buyDots.customdata[0][0];
+  assert.match(cowTip, /Buy \$5\.0k COW.*with USDC/);
+  assert.match(cowTip, /Filled <b>\$0\.0855/); // NOT rounded to $0.09!
+  assert.doesNotMatch(cowTip, /COW.*COW/);     // No duplicate token name!
+  assert.equal(buyDots.customdata[0][6], '0xc0w');
 
   // Non-live token returns false
   h.context.document.getElementById('pair').value = 'obscure';
