@@ -1,30 +1,44 @@
 #!/usr/bin/env python3
-"""Live ETH/USD price feed for the time-series views.
+"""Live ETH/USD price feed + CoW settlement stream for the time-series views.
 
-Two sources, polled server-side (no browser CORS limit, one shared poll for all viewers):
-  - CEX median: the median last price across Binance, Coinbase and Kraken, every ~1s. This
-    is the "true" off-chain price the propAMM on L2 ultimately tracks.
-  - On-chain mid: the Uniswap v3 USDC/WETH 0.05% pool mid from slot0, refreshed per new block
-    (~12s), via RPC_ETH.
+Polled server-side (no browser CORS limit, one shared poll for all viewers):
+  - CEX median: median last price across Binance, Coinbase and Kraken, fetched in
+    parallel every ~1s on the main loop.
+  - On-chain mid: Uniswap v3 USDC/WETH 0.05% pool mid from slot0, refreshed per new
+    block (~12s) on a background thread and stamped with the block's canonical timestamp.
+  - CoW settlements: GPv2 Trade + Settlement events scanned every ~15s on a background
+    thread, enriched with signed limits (CoW orderbook API) and solver display names
+    (CoW CMS, ~30min refresh) -> public/price/eth-settlements.json.
+  - Historic klines: Binance 24h / 7d / 30d series refreshed every ~5min on a background
+    thread -> public/price/eth-hist.json.
 
-A rolling ~1h history is written atomically to <public>/price/eth.json (served same-origin at
-/pro/price/eth.json), so the viewer's chart backfills on load and updates ~1s without any
-cross-origin request (the page CSP only allows 'self').
+A rolling 1h history is written atomically to <public>/price/eth.json (served same-origin
+at /pro/price/eth.json), so the viewer's chart backfills on load and updates ~1s without
+any cross-origin request (the page CSP only allows 'self').
 """
-import argparse, json, os, time, urllib.request
+import argparse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
+import os
 from pathlib import Path
+import threading
+import time
+import urllib.request
+import uuid
 
 UA = {'User-Agent': 'cowpro-price-feed/1.0', 'Accept': 'application/json'}
-# Uniswap v3 USDC/WETH 0.05% pool (mainnet); slot0() → sqrtPriceX96.
+# Uniswap v3 USDC/WETH 0.05% pool (mainnet); slot0() -> sqrtPriceX96.
 UNI_POOL = '0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640'
 SLOT0 = '0x3850c7bd'
-CEX_MAX = 3600   # ~1h at 1s
-UNI_MAX = 600
-# Historic ranges beyond the live ~1h buffer: Binance klines (keyless, one close per bucket).
-# key → (interval, limit) covering ~24h / ~7d / ~30d.
+WINDOW_MS = 3600 * 1000  # rolling 1h window for both CEX and on-chain buffers
+CEX_MAX = 3600           # ~1h at 1s
+UNI_MAX = 400            # >1h at ~12s/block
+MAX_BODY_BYTES = 4 * 1024 * 1024
+# Historic ranges beyond the live 1h buffer: Binance klines (keyless, one close per bucket).
 HIST = {'d1': ('5m', 288), 'd7': ('1h', 168), 'd30': ('4h', 180)}
-HIST_EVERY = 300.0   # refetch the historic series every ~5min
+HIST_EVERY = 300.0       # refetch the historic series every ~5min
+UNI_POLL_EVERY = 4.0     # check for a new Ethereum block every ~4s
 
 # CoW settlements (GPv2) for ETH/stable, over the live ~1h window, keyed off on-chain Trade events.
 SETTLEMENT = '0x9008D19f58AAbD9eD0D60971565AA8510560ab41'   # same address on every CoW chain
@@ -32,7 +46,7 @@ SETTLEMENT = '0x9008D19f58AAbD9eD0D60971565AA8510560ab41'   # same address on ev
 TRADE_TOPIC = '0xa07a543ab8a018198e99ca0184c93fe9050a79400a0a723441f84de1d972cc17'
 # keccak256("Settlement(address)") — carries the solver that settled the batch (indexed).
 SETTLE_TOPIC = '0x40338ce1a7c49204f0099533b1e9a7ee0a3d261f84974ab7af36105b8c4e9db4'
-# CoW CMS: authoritative solver name ↔ address map (the explorer's source). Keyed per chain/env.
+# CoW CMS: authoritative solver name <-> address map (the explorer's source). Keyed per chain/env.
 CMS_SOLVERS_URL = ('https://cms.cow.fi/api/solvers?fields[0]=displayName'
                    '&populate[solver_networks][fields][0]=address'
                    '&populate[solver_networks][populate][network][fields][0]=chainId'
@@ -48,9 +62,16 @@ SETTLE_CHUNK = 120       # eth_getLogs block window per request
 SETTLE_MAX_AGE = 3600_000  # keep ~1h of settlements (ms)
 
 
-def _get(url, timeout=4):
-    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
-        return json.load(r)
+def _opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _get(url, timeout=3.5):
+    with _opener().open(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
+        raw = r.read(MAX_BODY_BYTES + 1)
+    if len(raw) > MAX_BODY_BYTES:
+        raise ValueError('price_feed_response_too_large')
+    return json.loads(raw)
 
 
 def _binance():
@@ -74,36 +95,66 @@ def _median(values):
     return vals[n // 2] if n % 2 else (vals[n // 2 - 1] + vals[n // 2]) / 2
 
 
-def _cex_median():
+def _cex_median(pool=None):
+    fns = (_binance, _coinbase, _kraken)
     prices = []
-    for fn in (_binance, _coinbase, _kraken):
+    if pool is not None:
+        futures = [pool.submit(fn) for fn in fns]
         try:
-            p = fn()
-            if p and p > 0:
-                prices.append(p)
-        except Exception:
+            for fut in as_completed(futures, timeout=4.0):
+                try:
+                    p = fut.result()
+                    if p and p > 0:
+                        prices.append(p)
+                except Exception:
+                    pass
+        except TimeoutError:
             pass
+    else:
+        for fn in fns:
+            try:
+                p = fn()
+                if p and p > 0:
+                    prices.append(p)
+            except Exception:
+                pass
     return _median(prices), len(prices)
 
 
-def _rpc(url, data):
-    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_call',
-                       'params': [{'to': UNI_POOL, 'data': data}, 'latest']}).encode()
+def _rpc_call(url, method, params, timeout=8):
+    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}).encode()
     req = urllib.request.Request(url, data=body, headers={**UA, 'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=8) as r:
-        return json.load(r).get('result')
+    with _opener().open(req, timeout=timeout) as r:
+        raw = r.read(MAX_BODY_BYTES + 1)
+    if len(raw) > MAX_BODY_BYTES:
+        raise ValueError('price_feed_rpc_too_large')
+    decoded = json.loads(raw)
+    if decoded.get('error'):
+        raise RuntimeError('price_feed_rpc_error')
+    return decoded.get('result')
 
 
-def _block(url):
-    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_blockNumber', 'params': []}).encode()
-    req = urllib.request.Request(url, data=body, headers={**UA, 'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=8) as r:
-        return int(json.load(r).get('result', '0x0'), 16)
+def _latest_block(url):
+    header = _rpc_call(url, 'eth_getBlockByNumber', ['latest', False])
+    if not isinstance(header, dict) or not header.get('number') or not header.get('timestamp'):
+        return None, None, None
+    return int(header['number'], 16), int(header['timestamp'], 16) * 1000, header.get('hash')
+
+
+def _uni_mid(url, block_tag='latest'):
+    raw = _rpc_call(url, 'eth_call', [{'to': UNI_POOL, 'data': SLOT0}, block_tag])
+    if not isinstance(raw, str) or len(raw) < 66 or not raw.startswith('0x'):
+        return None
+    sx = int(raw[2:66], 16)
+    if not sx:
+        return None
+    sp = sx / (2 ** 96)
+    return round(1e12 / (sp * sp), 4) if sp else None   # USDC 6dec / WETH 18dec -> 1e12
 
 
 def _klines(interval, limit):
     rows = _get(f'https://api.binance.com/api/v3/klines?symbol=ETHUSDT&interval={interval}&limit={limit}', timeout=8)
-    # each row: [openTime, open, high, low, close, ...] → [openTime(ms), close]
+    # each row: [openTime, open, high, low, close, ...] -> [openTime(ms), close]
     return [[int(r[0]), round(float(r[4]), 4)] for r in rows]
 
 
@@ -117,26 +168,17 @@ def _history():
     return out
 
 
-def _uni_mid(url):
-    raw = _rpc(url, SLOT0)
-    sx = int(raw[2:66], 16) if raw else 0
-    if not sx:
-        return None
-    sp = sx / (2 ** 96)
-    return round(1e12 / (sp * sp), 4) if sp else None   # USDC 6dec / WETH 18dec → 1e12
-
-
 def _settlement_logs(url, frm, to, topics=None):
-    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_getLogs',
-                       'params': [{'address': SETTLEMENT, 'topics': topics or [TRADE_TOPIC],
-                                   'fromBlock': hex(frm), 'toBlock': hex(to)}]}).encode()
-    req = urllib.request.Request(url, data=body, headers={**UA, 'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.load(r).get('result') or []
+    return _rpc_call(url, 'eth_getLogs', [{
+        'address': SETTLEMENT,
+        'topics': topics or [TRADE_TOPIC],
+        'fromBlock': hex(frm),
+        'toBlock': hex(to),
+    }], timeout=15) or []
 
 
 def _cms_solvers():
-    """CoW CMS → {solver address (lowercase) → display name} for mainnet (all environments)."""
+    """CoW CMS -> {solver address (lowercase) -> display name} for mainnet (all environments)."""
     out = {}
     for it in (_get(CMS_SOLVERS_URL, timeout=12).get('data') or []):
         a = it.get('attributes', it)
@@ -152,16 +194,12 @@ def _cms_solvers():
 
 
 def _block_time_ms(url, blk):
-    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_getBlockByNumber',
-                       'params': [hex(blk), False]}).encode()
-    req = urllib.request.Request(url, data=body, headers={**UA, 'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=8) as r:
-        res = json.load(r).get('result') or {}
+    res = _rpc_call(url, 'eth_getBlockByNumber', [hex(blk), False], timeout=8) or {}
     return int(res.get('timestamp', '0x0'), 16) * 1000
 
 
 def _decode_trade(lg):
-    """GPv2 Trade log → an ETH/stable settlement {blk,side,exec,vol,quote,dec,uid}, or None."""
+    """GPv2 Trade log -> an ETH/stable settlement {blk,side,exec,vol,quote,dec,uid}, or None."""
     d = lg['data'][2:]
     w = lambda i: d[i * 64:(i + 1) * 64]
     sell = '0x' + w(0)[-40:]
@@ -188,11 +226,48 @@ def _order_limit(uid, side, dec):
     try:
         o = _get('https://api.cow.fi/mainnet/api/v1/orders/' + uid, timeout=8)
         sa, ba = int(o['sellAmount']), int(o['buyAmount'])
-        if side == 'sell':      # sold WETH → min stable/ETH willing to accept
+        if side == 'sell':      # sold WETH -> min stable/ETH willing to accept
             return round((ba / 10 ** dec) / (sa / 1e18), 2)
-        return round((sa / 10 ** dec) / (ba / 1e18), 2)   # bought WETH → max stable/ETH
+        return round((sa / 10 ** dec) / (ba / 1e18), 2)   # bought WETH -> max stable/ETH
     except Exception:
         return None
+
+
+def _atomic_write(path, body):
+    tmp = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
+    try:
+        tmp.write_bytes(body)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _trim_window(series, cutoff_ms):
+    while series and series[0].get('t', 0) < cutoff_ms:
+        series.popleft()
+
+
+def _poll_uni_once(rpc, last_block):
+    """Fetch Uniswap v3 mid for the latest block if newer than last_block.
+    Returns (new_point_or_None, updated_last_block, latest_block_seen). Never advances
+    last_block when _uni_mid fails so the block can be retried on the next tick."""
+    block, block_ts_ms, block_hash = _latest_block(rpc)
+    if not block:
+        return None, last_block, None
+    if block <= last_block:
+        return None, last_block, block
+    tag = {'blockHash': block_hash} if block_hash else hex(block)
+    try:
+        mid = _uni_mid(rpc, tag)
+    except Exception:
+        mid = _uni_mid(rpc, 'latest')
+    if mid is None:
+        return None, last_block, block
+    return {'t': block_ts_ms, 'p': mid, 'block': block}, block, block
 
 
 def main():
@@ -206,23 +281,27 @@ def main():
     out = out_dir / 'eth.json'
     hist_out = out_dir / 'eth-hist.json'
     settle_out = out_dir / 'eth-settlements.json'
+    lock = threading.Lock()
     cex = deque(maxlen=CEX_MAX)
     uni = deque(maxlen=UNI_MAX)
-    last_block = 0
+    last_block = [0]
+    latest_seen_block = [0]
+    dirty = [False]
     hist = {}
-    settles = []           # [{t,side,exec,limit,vol,quote,uid,dec}], newest kept ~1h
+    settles = []           # [{t,side,exec,limit,vol,quote,uid,dec,solverAddr}], newest kept ~1h
     seen = set()           # order uids already captured
-    by_uid = {}            # uid → trade dict (so a re-scan can backfill the solver on reloaded trades)
-    block_ts = {}          # block number → ms
+    by_uid = {}            # uid -> trade dict (so a re-scan can backfill the solver on reloaded trades)
+    block_ts = {}          # block number -> ms
     scan_state = {'last': 0}
-    solver_names = {}      # solver address (lowercase) → display name (from the CoW CMS)
-    # Reload prior history so a restart never starts the chart blank (caching: keep previous data).
+    solver_names = {}      # solver address (lowercase) -> display name (from the CoW CMS)
+    # Reload prior history so a restart never starts the chart blank.
     if out.exists():
         try:
             prior = json.loads(out.read_bytes())
             cex.extend(prior.get('cex', [])[-CEX_MAX:])
             uni.extend(prior.get('onchain', [])[-UNI_MAX:])
-            last_block = uni[-1]['block'] if uni else 0
+            last_block[0] = uni[-1]['block'] if uni else 0
+            latest_seen_block[0] = last_block[0]
         except Exception:
             pass
     if hist_out.exists():
@@ -235,13 +314,10 @@ def main():
             for t in json.loads(settle_out.read_bytes()).get('trades', []):
                 if t.get('uid') and t['uid'] not in seen:
                     seen.add(t['uid'])
-                    d = {**t, 'dec': 6}; settles.append(d); by_uid[t['uid']] = d   # re-scan backfills solver
+                    dec = 18 if t.get('quote') == 'DAI' else 6
+                    d = {**t, 'dec': dec}; settles.append(d); by_uid[t['uid']] = d   # re-scan backfills solver
         except Exception:
             pass
-    last_write = 0.0
-    last_hist = 0.0
-    last_settle = 0.0
-    last_solvers = 0.0
 
     def write_settlements(now, latest):
         frm = scan_state['last'] + 1 if scan_state['last'] else max(1, latest - SETTLE_LOOKBACK)
@@ -253,7 +329,7 @@ def main():
             except Exception:
                 failed = True
                 break
-            solver_of = {lg['transactionHash']: '0x' + lg['topics'][1][-40:]
+            solver_of = {lg['transactionHash']: '0x' + lg['topics'][1][-40:].lower()
                          for lg in logs if lg.get('topics') and lg['topics'][0] == SETTLE_TOPIC}
             for lg in logs:
                 if not lg.get('topics') or lg['topics'][0] != TRADE_TOPIC:
@@ -261,7 +337,7 @@ def main():
                 t = _decode_trade(lg)
                 if not t:
                     continue
-                if t['uid'] in seen:                                  # reloaded/known → backfill solver only
+                if t['uid'] in seen:                                  # reloaded/known -> backfill solver only
                     ex = by_uid.get(t['uid'])
                     if ex and not ex.get('solverAddr'):
                         ex['solverAddr'] = solver_of.get(lg['transactionHash'])
@@ -295,77 +371,106 @@ def main():
                                        'uid': t['uid'], 'solver': sname(t), 'solverAddr': t.get('solverAddr')}
                                       for t in settles if 't' in t]},
                           separators=(',', ':')).encode()
-        tmp = settle_out.with_suffix('.tmp')
-        tmp.write_bytes(body)
-        os.replace(tmp, settle_out)
+        _atomic_write(settle_out, body)
 
-    def write_hist(now):
-        fresh = _history()
-        for k, v in fresh.items():
-            if v:
-                hist[k] = v   # keep last-good for any range Binance failed on
-        if not hist:
-            return
-        body = json.dumps({'as_of': now, 'pair': 'ETH/USD',
-                           'source': 'Binance ETHUSDT klines', **hist},
-                          separators=(',', ':')).encode()
-        tmp = hist_out.with_suffix('.tmp')
-        tmp.write_bytes(body)
-        os.replace(tmp, hist_out)
-    print(f'price feed → {out}  interval={args.interval}s', flush=True)
-    while True:
-        now = int(time.time() * 1000)
-        if time.time() - last_solvers >= SOLVERS_EVERY:
+    def hist_worker():
+        while True:
             try:
-                fresh = _cms_solvers()
-                if fresh:
-                    solver_names.clear(); solver_names.update(fresh)
+                fresh = _history()
+                for k, v in fresh.items():
+                    if v:
+                        hist[k] = v  # keep last-good for any range Binance failed on
+                if hist:
+                    body = json.dumps({'as_of': int(time.time() * 1000), 'pair': 'ETH/USD',
+                                       'source': 'Binance ETHUSDT klines', **hist},
+                                      separators=(',', ':')).encode()
+                    _atomic_write(hist_out, body)
             except Exception:
                 pass
-            last_solvers = time.time()
-        price, sources = _cex_median()
-        if price is not None:
-            cex.append({'t': now, 'p': round(price, 4), 'n': sources})
-        # On-chain mid only on a new block (cheap; ~12s cadence).
-        block = None
-        if rpc:
+            time.sleep(HIST_EVERY)
+
+    def uni_worker():
+        while True:
             try:
-                block = _block(rpc)
+                point, updated, seen_blk = _poll_uni_once(rpc, last_block[0])
+                with lock:
+                    if seen_blk and seen_blk > latest_seen_block[0]:
+                        latest_seen_block[0] = seen_blk
+                    if point is not None:
+                        uni.append(point)
+                        last_block[0] = updated
+                        dirty[0] = True
             except Exception:
-                block = None
-            if block and block > last_block:
+                pass
+            time.sleep(UNI_POLL_EVERY)
+
+    def settle_worker():
+        last_solvers = 0.0
+        while True:
+            if time.time() - last_solvers >= SOLVERS_EVERY:
                 try:
-                    mid = _uni_mid(rpc)
-                    if mid:
-                        uni.append({'t': now, 'p': mid, 'block': block})
+                    fresh = _cms_solvers()
+                    if fresh:
+                        solver_names.clear(); solver_names.update(fresh)
                 except Exception:
                     pass
-                last_block = block
-        if rpc and block and time.time() - last_settle >= SETTLE_EVERY:
+                last_solvers = time.time()
             try:
-                write_settlements(now, block)
+                with lock:
+                    blk = latest_seen_block[0]
+                if not blk:
+                    blk, _, _ = _latest_block(rpc)
+                if blk:
+                    write_settlements(int(time.time() * 1000), blk)
             except Exception:
                 pass
-            last_settle = time.time()
-        if time.time() - last_hist >= HIST_EVERY:
+            time.sleep(SETTLE_EVERY)
+
+    threading.Thread(target=hist_worker, name='price-hist', daemon=True).start()
+    if rpc:
+        threading.Thread(target=uni_worker, name='price-uni', daemon=True).start()
+        threading.Thread(target=settle_worker, name='price-settle', daemon=True).start()
+
+    print(f'price feed -> {out}  interval={args.interval}s', flush=True)
+    cex_pool = ThreadPoolExecutor(max_workers=3)
+    try:
+        next_tick = time.monotonic()
+        while True:
+            now = int(time.time() * 1000)
             try:
-                write_hist(now)
+                price, sources = _cex_median(cex_pool)
             except Exception:
-                pass
-            last_hist = time.time()
-        if time.time() - last_write >= max(0.5, args.interval):
-            latest = {'cex': cex[-1]['p'] if cex else None,
-                      'onchain': uni[-1]['p'] if uni else None, 't': now}
-            body = json.dumps({'as_of': now, 'pair': 'ETH/USD',
-                               'sources': {'cex': 'median(Binance,Coinbase,Kraken)',
-                                           'onchain': 'Uniswap v3 USDC/WETH 0.05%'},
-                               'cex': list(cex), 'onchain': list(uni), 'latest': latest},
-                              separators=(',', ':')).encode()
-            tmp = out.with_suffix('.tmp')
-            tmp.write_bytes(body)
-            os.replace(tmp, out)
-            last_write = time.time()
-        time.sleep(args.interval)
+                price, sources = None, 0
+            should_write = False
+            with lock:
+                if price is not None:
+                    cex.append({'t': now, 'p': round(price, 4), 'n': sources})
+                    dirty[0] = True
+                cutoff = now - WINDOW_MS
+                _trim_window(cex, cutoff)
+                _trim_window(uni, cutoff)
+                if dirty[0] or not out.exists():
+                    cex_list = list(cex)
+                    uni_list = list(uni)
+                    dirty[0] = False
+                    should_write = True
+            if should_write:
+                latest = {'cex': cex_list[-1]['p'] if cex_list else None,
+                          'onchain': uni_list[-1]['p'] if uni_list else None, 't': now}
+                body = json.dumps({'as_of': now, 'pair': 'ETH/USD',
+                                   'sources': {'cex': 'median(Binance,Coinbase,Kraken)',
+                                               'onchain': 'Uniswap v3 USDC/WETH 0.05%'},
+                                   'cex': cex_list, 'onchain': uni_list, 'latest': latest},
+                                  separators=(',', ':')).encode()
+                _atomic_write(out, body)
+            next_tick += args.interval
+            sleep_for = next_tick - time.monotonic()
+            if sleep_for < 0:
+                next_tick = time.monotonic()
+                sleep_for = 0.05
+            time.sleep(sleep_for)
+    finally:
+        cex_pool.shutdown(wait=False)
 
 
 if __name__ == '__main__':
