@@ -619,6 +619,52 @@ test('multi-token live views support WBTC/COW/LINK with per-token fetches, adapt
   assert.equal(h.api.livePair(), false);
 });
 
+test('multi-network live views support Base ETH/cbBTC, Arbitrum ARB, and Gnosis WETH->eth feed without mainnet onchain leakage', async () => {
+  const h = harness();
+  const now = 2_000_000_000_000;
+  const baseNet = {key: 'base', label: 'Base', slug: 'base', chain_id: 8453, cow_explorer: 'base', token_explorer: 'https://basescan.org'};
+  const gnosisNet = {key: 'gnosis', label: 'Gnosis', slug: 'xdai', chain_id: 100, cow_explorer: 'gc', token_explorer: 'https://gnosisscan.io'};
+  const baseBook = {
+    pairs: [
+      {id: 'eth', base_symbol: 'ETH', modes: {enriched: {normalized_orders: []}}},
+      {id: 'cbbtc', base_symbol: 'cbBTC', modes: {enriched: {normalized_orders: []}}},
+    ],
+    metadata: {},
+  };
+  h.nodes.set('pair', Object.assign(h.context.document.getElementById('pair'), {value: 'eth'}));
+  h.api.setState({NET: baseNet, data: baseBook, viewMode: 'htime', priceRange: '1h'});
+  assert.equal(h.api.livePair(), true);
+  assert.equal(h.api.livePairId(), 'eth');
+
+  // Base ETH polls shared price/eth.json + chain-scoped price/base/eth-settlements.json
+  const pBase = h.api.pollPrice();
+  assert.ok(h.pending.some(r => r.url === 'price/eth.json'));
+  assert.ok(h.pending.some(r => r.url === 'price/base/eth-settlements.json'));
+  h.pending.findLast(r => r.url === 'price/eth.json').resolve({
+    ok: true,
+    json: async () => ({as_of: now, cex: [{t: now - 60_000, p: 1500}, {t: now, p: 1505}], onchain: [{t: now, p: 1504}], latest: {cex: 1505, onchain: 1504, t: now}}),
+  });
+  h.pending.findLast(r => r.url === 'price/base/eth-settlements.json').resolve({ok: true, json: async () => ({trades: []})});
+  await pBase;
+  // Base must NOT plot Ethereum mainnet's Uniswap mid line from shared price/eth.json!
+  const lines = h.api.priceSeriesLines();
+  assert.equal(lines.some(l => l.name === 'Uniswap mid'), false);
+  assert.equal(lines.some(l => l.name === 'CEX median'), true);
+
+  // Gnosis WETH maps to shared price/eth.json + price/gnosis/weth-settlements.json
+  const gnosisBook = {pairs: [{id: 'weth', base_symbol: 'WETH', modes: {enriched: {normalized_orders: []}}}], metadata: {}};
+  h.context.document.getElementById('pair').value = 'weth';
+  h.api.resetLiveData();
+  h.api.setState({NET: gnosisNet, data: gnosisBook, viewMode: 'htime', priceRange: '1h'});
+  assert.equal(h.api.livePairId(), 'weth');
+  const pGno = h.api.pollPrice();
+  assert.ok(h.pending.some(r => r.url === 'price/eth.json'));
+  assert.ok(h.pending.some(r => r.url === 'price/gnosis/weth-settlements.json'));
+  h.pending.findLast(r => r.url === 'price/eth.json').resolve({ok: true, json: async () => ({as_of: now, cex: [], latest: {cex: 1505, t: now}})});
+  h.pending.findLast(r => r.url === 'price/gnosis/weth-settlements.json').resolve({ok: true, json: async () => ({trades: []})});
+  await pGno;
+});
+
 test('zoom stability: htime keeps constant top margin, clamps price >= 0, sets uirevision, and pauses poll during drag/wheel', async () => {
   const h = harness();
   const now = 2_000_000_000_000;

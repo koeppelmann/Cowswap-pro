@@ -72,14 +72,16 @@ def slugify(symbol,address,seen):
         i+=1;slug=base+address[2:6]+str(i)
     seen.add(slug);return slug
 
-def derive_pairs(orders,metadata,stables,prices,limit=50,*,groups=None,usdc=USDC):
+def derive_pairs(orders,metadata,stables,prices,limit=50,*,groups=None,usdc=USDC,weth=None):
     """Non-mainnet networks have no curated book: rank every non-stable token that
     trades against a stable by its funded USD-equivalent size and expose the top ones
-    as base pairs. Symbol/decimals come from the same-block on-chain reads. 'eth' is
-    reserved so a token symboled 'ETH' can't collide with the mainnet family id."""
+    as base pairs. Symbol/decimals come from the same-block on-chain reads. When `weth`
+    is supplied (ETH-native EVM chains), native ETH (0xeeee...) and WETH always aggregate
+    into one unified 'eth' pair; otherwise 'eth' stays reserved."""
     meta={a.lower():v for a,v in metadata.items()}
     stables={s.lower() for s in stables}
     usdc=usdc.lower()
+    weth_l=weth.lower() if weth else None
     usd_denom=prices.get(usdc,0)*(10**int(meta[usdc]['decimals'])) if usdc in meta and prices.get(usdc,0)>0 else 0
     cap=None
     if groups is not None:
@@ -94,8 +96,10 @@ def derive_pairs(orders,metadata,stables,prices,limit=50,*,groups=None,usdc=USDC
         if o.get('funding_condition','none') not in ('none','unconditional','',None):continue
         s,b=o['sellToken'].lower(),o['buyToken'].lower()
         if (s in stables)==(b in stables):continue
-        base,stable=(b,s) if s in stables else (s,b)
-        if base not in meta or prices.get(base,0)<=0 or stable not in meta:continue
+        raw_base,stable=(b,s) if s in stables else (s,b)
+        base=weth_l if (weth_l and raw_base==ETH) else raw_base
+        base_px=prices.get(raw_base,0) or (prices.get(weth_l,0) if base==weth_l else 0)
+        if raw_base not in meta or base_px<=0 or stable not in meta:continue
         rem_sell=int(o['remaining_sell_atoms']);rem_buy=int(o['remaining_buy_atoms'])
         if rem_sell<=0 or rem_buy<=0:continue
         if cap is not None:
@@ -111,19 +115,23 @@ def derive_pairs(orders,metadata,stables,prices,limit=50,*,groups=None,usdc=USDC
             else:usd_val=alloc_sell/10**int(meta[stable]['decimals'])
         else:
             # Value asks at CoW reference price (not arbitrary maker signed limit price).
-            if usd_denom and prices.get(base,0)>0:usd_val=alloc_sell*prices[base]/usd_denom
+            if usd_denom and base_px>0:usd_val=alloc_sell*base_px/usd_denom
             else:usd_val=(rem_buy*alloc_sell//rem_sell)/10**int(meta[stable]['decimals'])
         size[base]=size.get(base,0.0)+usd_val
     ranked=sorted((b for b,usd in size.items() if usd>=1.0),key=lambda b:-size[b])[:limit]
     pairs=[];seen={'eth'}
     for base in ranked:
-        sym=meta[base]['symbol']
-        pairs.append({'id':slugify(sym,base,seen),'label':sym,'base_symbol':sym,'base_decimals':int(meta[base]['decimals']),'base_token':base})
+        if weth_l and base==weth_l:
+            pairs.append({'id':'eth','label':'ETH','base_symbol':'ETH','base_decimals':18,'base_token':weth_l})
+        else:
+            sym=meta[base]['symbol']
+            pairs.append({'id':slugify(sym,base,seen),'label':sym,'base_symbol':sym,'base_decimals':int(meta[base]['decimals']),'base_token':base})
     return pairs
 
 def build_snapshot(work,*,source_dir=None,funding_dir=None,network='mainnet'):
     cfg=networks.get(network);fam=cfg['eth_family']
     usdc=cfg['usdc'].lower();weth=cfg.get('weth',WETH).lower()
+    eth_weth_agg=(not fam) and cfg.get('evm',True) and cfg.get('native_symbol')=='ETH' and bool(cfg.get('weth'))
     work=Path(work);source_dir=Path(source_dir) if source_dir else work/'source'
     if not cfg.get('evm',True):
         # Solana (non-EVM): a dedicated collector emits the same intermediate files with a
@@ -167,7 +175,7 @@ def build_snapshot(work,*,source_dir=None,funding_dir=None,network='mainnet'):
         stables={s.lower() for s in networks.stable_metadata(network)}
         for address,meta in state['metadata'].items():
             if address.lower()!=ETH and looks_stable(meta.get('symbol','')):stables.add(address.lower())
-        extra=dict(usdc=usdc,stables=stables,weth=weth,eth_family=False)
+        extra=dict(usdc=usdc,stables=stables,weth=weth,eth_family=eth_weth_agg)
         # Keep only fully-readable orders: both tokens have on-chain metadata and (unless
         # it's a native sell, which the allocator excludes anyway) the sell-token funding
         # read succeeded. A single reverting/garbage token is dropped, not fatal.
@@ -179,8 +187,12 @@ def build_snapshot(work,*,source_dir=None,funding_dir=None,network='mainnet'):
         # rather than publishing a near-empty book. (A genuinely limit-order-free auction has no
         # selected orders to begin with, so TWAP-only networks are unaffected.)
         assert not (state['orders'] and not orders), 'all limit orders filtered — transient read failure'
-        template={'metadata':{},'pairs':derive_pairs(orders,state['metadata'],stables,prices,groups=state['groups'],usdc=usdc)}
+        if eth_weth_agg and prices.get(weth,0)<=0 and prices.get(ETH,0)>0:prices[weth]=prices[ETH]
+        template={'metadata':{},'pairs':derive_pairs(orders,state['metadata'],stables,prices,groups=state['groups'],usdc=usdc,weth=weth if eth_weth_agg else None)}
     metadata={**template.get('metadata',{}),**state['metadata']}
+    if eth_weth_agg:
+        metadata.setdefault(ETH,{'symbol':'ETH','decimals':18})
+        metadata.setdefault(weth,{'symbol':'WETH','decimals':18})
     # TWAP overlay: active TWAP parents are discovered per chainId from CoW's
     # programmatic-orders index and revalidated on-chain (ComposableCoW + the TWAP
     # handler are at the same address on every CoW network). Runs on every network;
@@ -193,7 +205,8 @@ def build_snapshot(work,*,source_dir=None,funding_dir=None,network='mainnet'):
     else:
         twaps={'schedules':[],'metadata':{},'coverage':{'status':'not_applicable'}}
     metadata.update(twaps.get('metadata',{}))
-    families=set();rates={ETH:Fraction(1),weth:Fraction(1)} if fam else {}
+    families={ETH,weth} if eth_weth_agg else set()
+    rates={ETH:Fraction(1),weth:Fraction(1)} if (fam or eth_weth_agg) else {}
     details=[dict(token=t,symbol=s,eth_per_token='1',source='1:1 ETH denomination')for t,s in [(ETH,'ETH'),(weth,'WETH')]]
     if fam:
         families={v['token']for v in template['pairs'][0]['conversions']}
@@ -213,7 +226,7 @@ def build_snapshot(work,*,source_dir=None,funding_dir=None,network='mainnet'):
         return result
     pairs=[]
     for prior in template['pairs']:
-        base=prior['base_token'].lower();family=fam and prior['id']=='eth'
+        base=prior['base_token'].lower();family=(fam or eth_weth_agg) and prior['id']=='eth'
         if family:base=weth
         reference_available=prices.get(base,0)>0
         assets=families if family else {base}
