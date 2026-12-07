@@ -21,6 +21,10 @@ UNI_POOL = '0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640'
 SLOT0 = '0x3850c7bd'
 CEX_MAX = 3600   # ~1h at 1s
 UNI_MAX = 600
+# Historic ranges beyond the live ~1h buffer: Binance klines (keyless, one close per bucket).
+# key → (interval, limit) covering ~24h / ~7d / ~30d.
+HIST = {'d1': ('5m', 288), 'd7': ('1h', 168), 'd30': ('4h', 180)}
+HIST_EVERY = 300.0   # refetch the historic series every ~5min
 
 
 def _get(url, timeout=4):
@@ -76,6 +80,22 @@ def _block(url):
         return int(json.load(r).get('result', '0x0'), 16)
 
 
+def _klines(interval, limit):
+    rows = _get(f'https://api.binance.com/api/v3/klines?symbol=ETHUSDT&interval={interval}&limit={limit}', timeout=8)
+    # each row: [openTime, open, high, low, close, ...] → [openTime(ms), close]
+    return [[int(r[0]), round(float(r[4]), 4)] for r in rows]
+
+
+def _history():
+    out = {}
+    for key, (interval, limit) in HIST.items():
+        try:
+            out[key] = _klines(interval, limit)
+        except Exception:
+            pass
+    return out
+
+
 def _uni_mid(url):
     raw = _rpc(url, SLOT0)
     sx = int(raw[2:66], 16) if raw else 0
@@ -94,9 +114,11 @@ def main():
     out_dir = args.public / 'price'
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / 'eth.json'
+    hist_out = out_dir / 'eth-hist.json'
     cex = deque(maxlen=CEX_MAX)
     uni = deque(maxlen=UNI_MAX)
     last_block = 0
+    hist = {}
     # Reload prior history so a restart never starts the chart blank (caching: keep previous data).
     if out.exists():
         try:
@@ -106,7 +128,27 @@ def main():
             last_block = uni[-1]['block'] if uni else 0
         except Exception:
             pass
+    if hist_out.exists():
+        try:
+            hist = {k: v for k, v in json.loads(hist_out.read_bytes()).items() if k in HIST}
+        except Exception:
+            pass
     last_write = 0.0
+    last_hist = 0.0
+
+    def write_hist(now):
+        fresh = _history()
+        for k, v in fresh.items():
+            if v:
+                hist[k] = v   # keep last-good for any range Binance failed on
+        if not hist:
+            return
+        body = json.dumps({'as_of': now, 'pair': 'ETH/USD',
+                           'source': 'Binance ETHUSDT klines', **hist},
+                          separators=(',', ':')).encode()
+        tmp = hist_out.with_suffix('.tmp')
+        tmp.write_bytes(body)
+        os.replace(tmp, hist_out)
     print(f'price feed → {out}  interval={args.interval}s', flush=True)
     while True:
         now = int(time.time() * 1000)
@@ -124,6 +166,12 @@ def main():
                     last_block = block
             except Exception:
                 pass
+        if time.time() - last_hist >= HIST_EVERY:
+            try:
+                write_hist(now)
+            except Exception:
+                pass
+            last_hist = time.time()
         if time.time() - last_write >= max(0.5, args.interval):
             latest = {'cex': cex[-1]['p'] if cex else None,
                       'onchain': uni[-1]['p'] if uni else None, 't': now}
