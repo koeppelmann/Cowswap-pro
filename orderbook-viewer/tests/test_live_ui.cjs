@@ -42,11 +42,11 @@ function harness() {
   };
   const pending = [];
   const Plotly = {
-    react(el, traces, layout) {
+    react(el, traces, layout, config) {
       const node = typeof el === 'string' ? document.getElementById(el) : el;
       node.data = traces;
       node.layout = layout;
-      reactCalls.push({traces, layout});
+      reactCalls.push({traces, layout, config});
       return Promise.resolve();
     },
     relayout(el, patch) {
@@ -85,7 +85,7 @@ function harness() {
   updateVisibleCount = () => {};
   bindChartHandlers = () => {};
   window.test = {
-    loadNetwork, pollSnapshot, pollPrice, renderLive, handleLiveZoom, highlightOrder, priceSeriesLines, escHtml, ensureBandPanel, updateLiveChrome,
+    loadNetwork, pollSnapshot, pollPrice, renderLive, handleLiveZoom, highlightOrder, priceSeriesLines, escHtml, ensureBandPanel, ensureFillsPopover, updateLiveChrome,
     setState(s) {
       if ('NET' in s) NET = s.NET;
       if ('data' in s) data = s.data;
@@ -271,8 +271,12 @@ test('escHtml escapes markup and index.html preserves settlements/fullscreen con
   assert.doesNotMatch(html, /script-src[^;]*unsafe-inline/);
   assert.match(html, /id="fillTop"/);
   assert.match(html, /id="fillColor"/);
+  assert.match(html, /id="fillsBtn"/);
+  assert.match(html, /id="fillsPopover"/);
   assert.match(html, /id="bandBtn"/);
-  assert.match(html, /id="liveKeyStrip"/);
+  assert.match(html, /id="volumeFilter"/);
+  assert.match(html, /id="settingsItems"/);
+  assert.doesNotMatch(html, /id="liveKeyStrip"/);
   assert.match(html, /id="chartTitle"/);
   assert.match(html, /id="chartHint"/);
   assert.match(html, /id="fullscreen"/);
@@ -320,7 +324,10 @@ test('CEX band renders translucent ±bps ribbon in htime & vtime and clearly dif
   assert.equal(whiskers.length, 2); // split into in-band (0.65) and out-of-band (0.18)
   assert.deepEqual([...whiskers.map(w => w.opacity)].sort(), [0.18, 0.65]);
   assert.equal(h.context.document.getElementById('bandBtnVal').textContent, '±5 bps');
+  assert.equal(h.context.document.getElementById('fillsBtnVal').textContent, '2');
   assert.match(h.context.document.getElementById('liveFillStats').textContent, /1 in ±5 bps/);
+  assert.ok(h.reactCalls.at(-1).config.modeBarButtonsToRemove.includes('select2d'));
+  assert.ok(h.reactCalls.at(-1).config.modeBarButtonsToRemove.includes('lasso2d'));
 
   // Verify orientation swap in vtime
   h.api.setState({viewMode: 'vtime'});
@@ -377,19 +384,39 @@ test('zero-visible-depth hides bogus depth ticks and shows off-screen best quote
   assert.equal(layout.annotations.some(a => a.name === 'live-offscreen-bid'), false);
 });
 
-test('live chrome updates title, AMM disabled state, orientation-accurate fill key, and footer hint, and restores Depth chrome', () => {
+test('live chrome updates .is-live, title, AMM disabled state, Fills/Band pills, Volume placement, and restores Depth chrome', () => {
   const h = harness();
   const asOf = 2_000_000_000_000;
   const ethBook = {pairs: [{id: 'eth', base_symbol: 'ETH', modes: {enriched: {normalized_orders: []}}}], metadata: {}};
+  const panelClasses = new Set();
+  const chartPanel = {classList: {toggle(c, on) { if (on) panelClasses.add(c); else panelClasses.delete(c); }}};
+  h.context.document.querySelector = sel => sel === '.chart-panel' ? chartPanel : null;
+  const controls = {
+    children: [],
+    insertBefore(el) { el.parentElement = this; this.children.push(el); return el; },
+  };
+  const settingsItems = h.context.document.getElementById('settingsItems');
+  settingsItems.insertBefore = function(el) { el.parentElement = this; this.children.unshift(el); return el; };
+  const settingsMenu = h.context.document.getElementById('settingsMenu');
+  settingsMenu.parentElement = controls;
+  const volFilter = h.context.document.getElementById('volumeFilter');
+  volFilter.parentElement = controls;
+
   h.nodes.set('pair', Object.assign(h.context.document.getElementById('pair'), {value: 'eth'}));
   h.api.setState({
-    NET: mainnet, data: ethBook, viewMode: 'htime', priceRange: '1h',
+    NET: mainnet, data: ethBook, viewMode: 'htime', priceRange: '1h', fillColor: 'solver',
     priceData: {as_of: asOf, cex: [{t: asOf - 60_000, p: 2000}, {t: asOf, p: 2001}], onchain: [{t: asOf - 60_000, p: 2005}]},
+    settleData: {trades: [
+      {t: asOf - 30_000, side: 'buy', exec: 2000.5, limit: 2010, vol: 50000, quote: 'USDC', uid: '0x11', solver: 'Rizzolver'},
+    ]},
   });
   h.api.renderLive();
+  assert.equal(panelClasses.has('is-live'), true);
+  assert.equal(volFilter.parentElement, settingsItems);
   assert.equal(h.context.document.getElementById('chartTitle').textContent, 'Live price & depth');
   assert.equal(h.context.document.getElementById('amm').disabled, true);
-  assert.equal(h.context.document.getElementById('liveKeyStrip').hidden, false);
+  assert.equal(h.context.document.getElementById('fillsBtn').hidden, false);
+  assert.equal(h.context.document.getElementById('fillsBtnVal').textContent, '1 · Solver');
   assert.equal(h.context.document.getElementById('bandBtn').hidden, false);
   assert.match(h.context.document.getElementById('chartHint').textContent, /Click a fill ↗ CoW Explorer/);
   assert.equal(h.context.document.getElementById('liveFillKey').textContent, '●Limit (size = vol)─Exec│Price improvement');
@@ -404,16 +431,19 @@ test('live chrome updates title, AMM disabled state, orientation-accurate fill k
   h.api.renderLive({reuseCommon: true});
   assert.equal(h.reactCalls.at(-1).layout.annotations.some(a => a.name === 'live-now-uni'), false);
 
-  // Depth mode restores exact original chrome
+  // Depth mode restores exact original chrome & returns Volume to top toolbar
   h.api.updateLiveChrome(false);
+  assert.equal(panelClasses.has('is-live'), false);
+  assert.equal(volFilter.parentElement, controls);
   assert.equal(h.context.document.getElementById('chartTitle').textContent, 'Market depth');
   assert.equal(h.context.document.getElementById('amm').disabled, false);
-  assert.equal(h.context.document.getElementById('liveKeyStrip').hidden, true);
+  assert.equal(h.context.document.getElementById('fillsBtn').hidden, true);
+  assert.equal(h.context.document.getElementById('fillsPopover').hidden, true);
   assert.equal(h.context.document.getElementById('bandBtn').hidden, true);
   assert.match(h.context.document.getElementById('chartHint').textContent, /Click a point for order details/);
 });
 
-test('ensureBandPanel mounts inside fullscreenElement or .chart-panel so it stays visible in fullscreen', () => {
+test('ensureBandPanel and ensureFillsPopover mount inside fullscreenElement or .chart-panel so they stay visible in fullscreen', () => {
   const h = harness();
   const chartPanel = {
     tag: 'chart-panel', children: [],
@@ -429,9 +459,13 @@ test('ensureBandPanel mounts inside fullscreenElement or .chart-panel so it stay
   h.context.document.createElement = tag => Object.assign(origCreate(tag), {setAttribute() {}});
 
   const panel = h.api.ensureBandPanel();
+  const fillsPop = h.api.ensureFillsPopover();
   assert.equal(panel.parentElement, chartPanel);
+  assert.equal(fillsPop.parentElement, chartPanel);
 
   h.context.document.fullscreenElement = fsEl;
   h.api.ensureBandPanel();
+  h.api.ensureFillsPopover();
   assert.equal(panel.parentElement, fsEl);
+  assert.equal(fillsPop.parentElement, fsEl);
 });
