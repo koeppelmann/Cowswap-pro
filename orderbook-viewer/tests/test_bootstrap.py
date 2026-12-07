@@ -108,6 +108,6 @@ class ColdStartAssets(unittest.TestCase):
             html=(cache.public/'index.html').read_text()
             self.assertIn('CoW Swap',html)
             self.assertIn('href="/pro/"',html)
-            self.assertNotIn('dfusion',html.lower())
+            self.assertNotIn('dfusion-limit-depth',html.lower())   # old viewer alias; the "Dfusion" solver name is legitimate UI
             self.assertTrue(list(cache.public.glob('depth.*.js')))
             self.assertIsNone(cache._thread)
