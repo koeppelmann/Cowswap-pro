@@ -84,7 +84,7 @@ function harness() {
   updateVisibleCount = () => {};
   bindChartHandlers = () => {};
   window.test = {
-    loadNetwork, pollSnapshot, pollPrice, renderLive, handleLiveZoom, highlightOrder, priceSeriesLines, escHtml,
+    loadNetwork, pollSnapshot, pollPrice, renderLive, handleLiveZoom, highlightOrder, priceSeriesLines, escHtml, ensureBandPanel,
     setState(s) {
       if ('NET' in s) NET = s.NET;
       if ('data' in s) data = s.data;
@@ -95,6 +95,7 @@ function harness() {
       if ('hoverActive' in s) hoverActive = s.hoverActive;
       if ('fillColor' in s) fillColor = s.fillColor;
       if ('fillTop' in s) fillTop = s.fillTop;
+      if ('cexBandBps' in s) cexBandBps = s.cexBandBps;
       if ('lastSnapshotId' in s) lastSnapshotId = s.lastSnapshotId;
       if ('livePriceRange' in s) livePriceRange = s.livePriceRange;
       if ('liveCommonCache' in s) liveCommonCache = s.liveCommonCache;
@@ -269,4 +270,77 @@ test('escHtml escapes markup and index.html preserves settlements/fullscreen con
   assert.match(html, /id="fillTop"/);
   assert.match(html, /id="fillColor"/);
   assert.match(html, /id="fullscreen"/);
+});
+
+test('htime never sets marker:undefined on line-only depth traces (Plotly crash regression)', () => {
+  const h = harness();
+  const ethBook = {pairs: [{id: 'eth', base_symbol: 'ETH', modes: {enriched: {normalized_orders: []}}}], metadata: {}};
+  h.nodes.set('pair', Object.assign(h.context.document.getElementById('pair'), {value: 'eth'}));
+  h.api.setState({NET: mainnet, data: ethBook, viewMode: 'htime', priceRange: '1h'});
+  h.api.renderLive();
+  const chart = h.context.document.getElementById('chart');
+  const bidTrace = chart.data.find(t => t.name === 'Bids');
+  assert.ok(bidTrace);
+  assert.equal('marker' in bidTrace, false);
+  assert.equal(bidTrace.xaxis, 'x2');
+  assert.equal(bidTrace.yaxis, 'y');
+});
+
+test('CEX band renders translucent ±bps ribbon in htime & vtime and clearly differentiates in/out-of-band fills + whiskers', () => {
+  const h = harness();
+  const asOf = 2_000_000_000_000;
+  const ethBook = {pairs: [{id: 'eth', base_symbol: 'ETH', modes: {enriched: {normalized_orders: []}}}], metadata: {}};
+  h.nodes.set('pair', Object.assign(h.context.document.getElementById('pair'), {value: 'eth'}));
+  h.api.setState({
+    NET: mainnet, data: ethBook, viewMode: 'htime', priceRange: '1h', cexBandBps: 5, fillColor: 'side', fillTop: 10,
+    priceData: {as_of: asOf, cex: [{t: asOf - 60_000, p: 2000}, {t: asOf, p: 2000}], onchain: [{t: asOf - 60_000, p: 2000}]},
+    settleData: {trades: [
+      {t: asOf - 30_000, side: 'buy', exec: 2000.5, limit: 2010, vol: 50000, quote: 'USDC', uid: '0x11', solver: 'Rizzolver'}, // 2.5 bps (in-band)
+      {t: asOf - 20_000, side: 'buy', exec: 2005.0, limit: 2020, vol: 40000, quote: 'USDC', uid: '0x22', solver: 'Dfusion'},   // 25 bps (out-of-band)
+    ]},
+  });
+  h.api.renderLive();
+  const chart = h.context.document.getElementById('chart');
+  const bandH = chart.data.find(t => t.meta && t.meta.cexBand);
+  assert.ok(bandH);
+  assert.equal(bandH.fill, 'toself');
+  assert.equal(bandH.x.length, 4);
+  assert.ok(Math.abs(bandH.y[0] - 2001) < 1e-6); // +5 bps
+  assert.ok(Math.abs(bandH.y[2] - 1999) < 1e-6); // -5 bps
+  const dots = chart.data.find(t => t.name === 'Buy fills');
+  assert.deepEqual([...dots.marker.opacity], [1, 0.12]);
+  const whiskers = chart.data.filter(t => t.meta && t.meta.wh);
+  assert.equal(whiskers.length, 2); // split into in-band (0.65) and out-of-band (0.10)
+  assert.deepEqual([...whiskers.map(w => w.opacity)].sort(), [0.1, 0.65]);
+
+  // Verify orientation swap in vtime
+  h.api.setState({viewMode: 'vtime'});
+  h.api.renderLive({reuseCommon: true});
+  const bandV = chart.data.find(t => t.meta && t.meta.cexBand);
+  assert.ok(bandV);
+  assert.ok(Math.abs(bandV.x[0] - 2001) < 1e-6);
+  assert.equal(bandV.y[0], asOf - 60_000);
+});
+
+test('ensureBandPanel mounts inside fullscreenElement or .chart-panel so it stays visible in fullscreen', () => {
+  const h = harness();
+  const chartPanel = {
+    tag: 'chart-panel', children: [],
+    appendChild(el) { el.parentElement = this; this.children.push(el); return el; },
+  };
+  const fsEl = {
+    tag: 'fullscreen-el', children: [],
+    appendChild(el) { el.parentElement = this; this.children.push(el); return el; },
+  };
+  h.context.document.querySelector = sel => sel === '.chart-panel' ? chartPanel : null;
+  h.context.document.fullscreenElement = null;
+  const origCreate = h.context.document.createElement;
+  h.context.document.createElement = tag => Object.assign(origCreate(tag), {setAttribute() {}});
+
+  const panel = h.api.ensureBandPanel();
+  assert.equal(panel.parentElement, chartPanel);
+
+  h.context.document.fullscreenElement = fsEl;
+  h.api.ensureBandPanel();
+  assert.equal(panel.parentElement, fsEl);
 });

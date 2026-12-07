@@ -18,7 +18,7 @@
   const orderExplorer=uid=>'https://explorer.cow.fi/'+(NET&&NET.cow_explorer?NET.cow_explorer+'/':'')+'orders/'+uid;
   const axisLabel = (value, base) => {if(value===0)return base?'0':'$0';const label=value>=1000?compact(value):String(Number(value.toPrecision(6)));return (base?'':'$')+label;};
   function volumeTicks(rawMax,compressed,unit,base){rawMax=Math.max(rawMax,unit);const values=[0];if(compressed){const start=Math.ceil(Math.log10(unit));for(let p=start;p<=Math.ceil(Math.log10(rawMax));p++){const v=10**p;if(v<=rawMax*1.08)values.push(v);}}else{const scale=10**Math.floor(Math.log10(rawMax/5));const ratio=rawMax/5/scale;const step=(ratio<=1?1:ratio<=2?2:ratio<=5?5:10)*scale;for(let v=step;v<=rawMax*1.08;v+=step)values.push(v);}return {tickvals:values.map(v=>compressed?Math.log10(1+v/unit):v),ticktext:values.map(v=>axisLabel(v,base))};}
-  function visibleDepthMax(traces,range,unit,priceKey){priceKey=priceKey||'x';let max=unit;const lo=range?Math.min(...range):-Infinity,hi=range?Math.max(...range):Infinity;for(const t of traces){if(!t.customdata||t.meta&&t.meta.settle)continue;const c=t[priceKey];for(let i=0;i<c.length;i++){const x=Number(c[i]);if(x>=lo&&x<=hi)max=Math.max(max,Number(t.customdata[i][7]));if(i>0){const prev=Number(c[i-1]);if(Math.min(x,prev)<=hi&&Math.max(x,prev)>=lo)max=Math.max(max,Number(t.customdata[i][7]),Number(t.customdata[i-1][7]));}}}return max;}
+  function visibleDepthMax(traces,range,unit,priceKey){priceKey=priceKey||'x';let max=unit;const lo=range?Math.min(...range):-Infinity,hi=range?Math.max(...range):Infinity;for(const t of traces){if(!t.customdata||(t.meta&&(t.meta.settle||t.meta.cexBand)))continue;const c=t[priceKey];for(let i=0;i<c.length;i++){const x=Number(c[i]);if(x>=lo&&x<=hi)max=Math.max(max,Number(t.customdata[i][7]));if(i>0){const prev=Number(c[i-1]);if(Math.min(x,prev)<=hi&&Math.max(x,prev)>=lo)max=Math.max(max,Number(t.customdata[i][7]),Number(t.customdata[i-1][7]));}}}return max;}
   const short = s => s ? s.slice(0,6)+'…'+s.slice(-4) : '—';
   const compact = value => Number(value).toLocaleString('en-US',{notation:'compact',maximumFractionDigits:2});
   const money = value => {const n=Number(value),a=Math.abs(n);if(a>0&&a<0.000001)return '$'+n.toPrecision(4);const digits=a>0&&a<10?Math.min(12,Math.max(5,Math.ceil(-Math.log10(a))+3)):2;return '$'+n.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:digits});};
@@ -234,10 +234,23 @@
     }else{
       const center=liveCenter(C.ref);
       const hp=lines.flatMap(l=>l.p).filter(Number.isFinite);
-      const q=[C.bid,C.ask,C.ref].filter(v=>v!=null&&v>0);
-      let lo=C.bounds?C.bounds[0]:(q.length?Math.min(...q)*0.97:C.ref*0.95),hi=C.bounds?C.bounds[1]:(q.length?Math.max(...q)*1.03:C.ref*1.05);
-      if(hp.length){lo=Math.min(lo,Math.min(...hp));hi=Math.max(hi,Math.max(...hp));}
-      const half=Math.max(Math.abs(center-lo),Math.abs(hi-center),center*0.004)*1.04;
+      const winMode=$('window')?.value;
+      let lo,hi;
+      if(winMode==='quotes'){
+        // In live "Best quotes" mode, frame the price history and near-market best bid/ask
+        // without letting far-away TWAP orders blow up the price axis by 10x.
+        const near=[C.bid,C.ask].filter(v=>v!=null&&v>0&&Math.abs(v-center)<=center*0.08);
+        const pts=[...hp,...near,center].filter(Number.isFinite);
+        lo=Math.min(...pts);hi=Math.max(...pts);
+      }else{
+        const q=[C.bid,C.ask,C.ref].filter(v=>v!=null&&v>0);
+        lo=C.bounds?C.bounds[0]:(q.length?Math.min(...q)*0.97:C.ref*0.95);
+        hi=C.bounds?C.bounds[1]:(q.length?Math.max(...q)*1.03:C.ref*1.05);
+        if(hp.length){lo=Math.min(lo,Math.min(...hp));hi=Math.max(hi,Math.max(...hp));}
+      }
+      const pad=winMode==='quotes'?1.12:1.04;
+      const minHalf=winMode==='quotes'?center*0.008:center*0.004;
+      const half=Math.max(Math.abs(center-lo),Math.abs(hi-center),minHalf)*pad;
       priceRng=[Math.max(0,center-half),center+half];
     }
     const times=lines.flatMap(l=>l.t),tmin=times.length?Math.min(...times):null,tmax=times.length?Math.max(...times):null;
@@ -252,10 +265,28 @@
     if(C.hasReference&&C.ref>=priceRng[0]&&C.ref<=priceRng[1])shapes.push(priceLine(C.ref,{line:{color:'#8d9db8',width:1,dash:'dash'}}));
     // ONE plot, shared PRICE axis, two value axes overlaid in the same box: time + order-book depth.
     // Depth keeps its price coordinate on the shared axis; the price-history line is price-over-time.
+    // IMPORTANT: never attach `marker: undefined` on line-only traces — Plotly checks `'line' in trace.marker`!
     const rotateMarker=m=>m&&Array.isArray(m.symbol)?{...m,symbol:m.symbol.map(s=>s==='line-ew'?'line-ns':s)}:m;
     const depth=C.traces.map(t=>horizontal
-      ?{...t,x:t.y,y:t.x,xaxis:'x2',yaxis:'y',fill:t.fill==='tozeroy'?'tozerox':t.fill,marker:t.meta?.twap?rotateMarker(t.marker):t.marker}
+      ?{...t,x:t.y,y:t.x,xaxis:'x2',yaxis:'y',fill:t.fill==='tozeroy'?'tozerox':t.fill,...(t.meta?.twap?{marker:rotateMarker(t.marker)}:{})}
       :{...t,xaxis:'x',yaxis:'y2'});
+    // Visible translucent ±bps ribbon around the CEX median line whenever cexBandBps > 0.
+    // Closed polygon (`fill:'toself'`) works identically in both htime and reversed-time vtime.
+    const bandTr=[];
+    if(cexBandBps>0){
+      const cexLine=lines.find(l=>l.name==='CEX median'||l.name==='ETH/USD');
+      if(cexLine&&cexLine.t.length>=2){
+        const k=cexBandBps/1e4,up=cexLine.p.map(p=>p*(1+k)),dn=cexLine.p.map(p=>p*(1-k));
+        const tPoly=[...cexLine.t,...cexLine.t.slice().reverse()],pPoly=[...up,...dn.slice().reverse()];
+        bandTr.push({
+          type:'scatter',mode:'lines',fill:'toself',fillcolor:'rgba(232,196,106,0.22)',
+          line:{color:'rgba(232,196,106,0.65)',width:1,dash:'dot'},
+          x:horizontal?tPoly:pPoly,y:horizontal?pPoly:tPoly,
+          xaxis:'x',yaxis:'y',hoverinfo:'skip',showlegend:false,
+          meta:{cexBand:true,bandFor:cexLine.name}
+        });
+      }
+    }
     // Each price line is its own independent legend entry (no legendgroup -> click toggles one line).
     const price=lines.map(l=>horizontal
       ?{type:'scatter',mode:'lines',x:l.t,y:l.p,xaxis:'x',yaxis:'y',line:{color:l.color,width:1.6,shape:l.step?'hv':'linear'},name:l.name,hovertemplate:l.name+' $%{y:,.2f}<br>%{x|%b %d, %H:%M:%S}<extra></extra>'}
@@ -273,8 +304,9 @@
       const nearP=(arr,t)=>{if(!arr||!arr.length)return null;let best=arr[0],bd=Math.abs(arr[0].t-t);for(const d of arr){const dd=Math.abs(d.t-t);if(dd<bd){bd=dd;best=d;}}return best.p;};
       const cexA=(priceData&&priceData.cex)||[],oncA=(priceData&&priceData.onchain)||[];
       // CEX band: when active (1-10 bps), fills executed within ±bps of the CEX median at their
-      // time stay solid; fills outside the band fade. Off (0) → everything solid.
-      const bandBase=s=>{if(!cexBandBps)return 1;const m=nearP(cexA,s.t);if(m==null)return 1;return Math.abs(s.exec-m)<=m*cexBandBps/1e4?1:0.28;};
+      // time stay solid; fills (and their whiskers) outside the band strongly fade. Off (0) -> all solid.
+      const inBand=s=>{if(!cexBandBps)return true;const m=nearP(cexA,s.t);if(m==null)return true;return Math.abs(s.exec-m)<=m*cexBandBps/1e4;};
+      const bandBase=s=>inBand(s)?1:0.12;
       const bucket=s=>{const n=(s.solver||'').toLowerCase();return /rizz/.test(n)?'Rizzolver':/fusion/.test(n)?'Dfusion':'Other';};
       const bySolver=fillColor==='solver';
       const groups=bySolver
@@ -285,9 +317,15 @@
         const fs=win.filter(s=>keyOf(s)===key).sort((a,b)=>b.vol-a.vol).slice(0,fillTop);   // largest N per group
         if(!fs.length)continue;
         const grp='settle·'+key,label=bySolver?key:(key==='buy'?'Buy fills':'Sell fills'),at=(price,t)=>horizontal?{x:t,y:price}:{x:price,y:t};
-        const wx=[],wy=[];
-        for(const s of fs){if(s.limit==null)continue;const a=at(s.exec,s.t),b=at(s.limit,s.t);wx.push(a.x,b.x,null);wy.push(a.y,b.y,null);}
-        if(wx.length)settleTr.push({x:wx,y:wy,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.3},opacity:0.65,hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true,wh:true}});
+        const wxIn=[],wyIn=[],wxOut=[],wyOut=[];
+        for(const s of fs){
+          if(s.limit==null)continue;
+          const a=at(s.exec,s.t),b=at(s.limit,s.t);
+          if(inBand(s)){wxIn.push(a.x,b.x,null);wyIn.push(a.y,b.y,null);}
+          else{wxOut.push(a.x,b.x,null);wyOut.push(a.y,b.y,null);}
+        }
+        if(wxIn.length)settleTr.push({x:wxIn,y:wyIn,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.3},opacity:0.65,hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true,wh:true}});
+        if(wxOut.length)settleTr.push({x:wxOut,y:wyOut,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.1},opacity:0.10,hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true,wh:true}});
         settleTr.push({x:fs.map(s=>at(s.exec,s.t).x),y:fs.map(s=>at(s.exec,s.t).y),xaxis:'x',yaxis:'y',mode:'markers',
           marker:{symbol:horizontal?'line-ew-open':'line-ns-open',size:12,color:c,opacity:fs.map(bandBase),line:{color:c,width:1.7}},hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true}});
         settleTr.push({x:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).x),y:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).y),
@@ -303,13 +341,14 @@
     }
     // Preserve show/hide across live re-renders and range switches. Keep it per legend-group
     // (settlement = whisker+tick+dot share a group) so toggling one legend entry hides the whole thing.
-    const allTraces=[...depth,...price,...settleTr],cur=$('chart').data;
+    const allTraces=[...depth,...bandTr,...price,...settleTr],cur=$('chart').data;
     if(cur)for(const t of cur){
       if(t.name&&t.visible!==undefined)liveLegendVis[t.name]=t.visible;
       if(t.legendgroup&&t.name&&t.visible!==undefined)liveLegendGrp[t.legendgroup]=t.visible;
     }
     for(const t of allTraces){
-      if(t.legendgroup&&t.legendgroup in liveLegendGrp&&liveLegendGrp[t.legendgroup]!==undefined)t.visible=liveLegendGrp[t.legendgroup];
+      if(t.meta?.cexBand&&t.meta.bandFor in liveLegendVis&&liveLegendVis[t.meta.bandFor]!==undefined)t.visible=liveLegendVis[t.meta.bandFor];
+      else if(t.legendgroup&&t.legendgroup in liveLegendGrp&&liveLegendGrp[t.legendgroup]!==undefined)t.visible=liveLegendGrp[t.legendgroup];
       else if(t.name&&t.name in liveLegendVis&&liveLegendVis[t.name]!==undefined)t.visible=liveLegendVis[t.name];
     }
     const mobile=window.innerWidth<600,grid='#202027';
@@ -322,29 +361,40 @@
     const layout=horizontal
       ?{yaxis:{...priceAx,domain:[0,1],anchor:'x'},xaxis:{...timeAx,...tRangeH,domain:[0,1],anchor:'y',title:{text:'time →',font:{size:11}}},xaxis2:{...volAx,domain:[0,1],anchor:'y',overlaying:'x',side:'top',range:[upper,0]}}
       :{xaxis:{...priceAx,domain:[0,1],anchor:'y'},yaxis:{...timeAx,...tRangeV,domain:[0,1],anchor:'x',title:{text:'time · now ↓',font:{size:11}}},yaxis2:{...volAx,domain:[0,1],anchor:'x',overlaying:'y',side:'right',range:[0,upper]}};
-    const plotted=Plotly.react('chart',allTraces,{paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:chartHeight(),margin:{l:mobile?55:70,r:22,t:34,b:48},legend:{orientation:'h',x:0,y:1.08,font:{size:11},tracegroupgap:12,itemclick:'toggle',itemdoubleclick:'toggleothers'},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11},namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-eth-live'}});
+    const plotted=Plotly.react('chart',allTraces,{paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:chartHeight(),margin:{l:mobile?55:70,r:horizontal?22:(mobile?44:56),t:horizontal?52:38,b:48},legend:{orientation:'h',x:0,y:horizontal?1.14:1.08,font:{size:11},tracegroupgap:12,itemclick:'toggle',itemdoubleclick:'toggleothers'},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11},namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-eth-live'}});
     updateVisibleCount(priceRng);
     Promise.resolve(plotted).then(()=>{bindChartHandlers($('chart'));wireCexBandLegend($('chart'));});
   }
-  function ensureBandPanel(){
-    if(bandPanel)return bandPanel;
-    if(typeof document==='undefined'||!document.body||!document.createElement)return null;
-    const p=document.createElement('div');p.className='cex-band';p.hidden=true;
-    p.innerHTML='CEX band ±<b id="cexBandVal">off</b> bps<input type="range" id="cexBandRange" min="0" max="10" step="1" value="0" aria-label="CEX price band in bps">';
-    document.body.appendChild(p);
-    p.addEventListener('mouseenter',()=>{clearTimeout(bandHideTO);bandOpen=true;});
-    p.addEventListener('mouseleave',()=>{clearTimeout(bandHideTO);bandHideTO=setTimeout(()=>{p.hidden=true;bandOpen=false;},260);});
-    p.querySelector('#cexBandRange').addEventListener('input',e=>{cexBandBps=+e.target.value;$('cexBandVal').textContent=cexBandBps||'off';clearTimeout(bandHideTO);bandOpen=true;if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});
-    return (bandPanel=p);
+  function bandHost(){
+    if(typeof document==='undefined')return null;
+    return document.fullscreenElement||document.querySelector?.('.chart-panel')||document.body||null;
   }
-  // Hover the "CEX median" legend entry → reveal the band slider anchored beneath it. Re-wired after
+  function ensureBandPanel(){
+    if(typeof document==='undefined'||!document.createElement)return null;
+    const host=bandHost();if(!host||!host.appendChild)return null;
+    if(!bandPanel){
+      const p=document.createElement('div');p.className='cex-band';p.hidden=true;
+      const val=document.createElement('b');val.id='cexBandVal';val.textContent=cexBandBps||'off';
+      const inp=document.createElement('input');inp.type='range';inp.id='cexBandRange';inp.min='0';inp.max='10';inp.step='1';inp.value=String(cexBandBps);inp.setAttribute('aria-label','CEX price band in bps');
+      p.append(document.createTextNode('CEX band ±'),val,document.createTextNode(' bps'),inp);
+      p.addEventListener('mouseenter',()=>{clearTimeout(bandHideTO);bandOpen=true;});
+      p.addEventListener('mouseleave',()=>{clearTimeout(bandHideTO);bandHideTO=setTimeout(()=>{p.hidden=true;bandOpen=false;},260);});
+      inp.addEventListener('input',e=>{cexBandBps=+e.target.value;val.textContent=cexBandBps||'off';clearTimeout(bandHideTO);bandOpen=true;if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});
+      bandPanel=p;
+    }
+    // Always keep the popover mounted inside the active fullscreen element (or .chart-panel)
+    // so native Fullscreen API top-layer rendering never hides it behind the fullscreen chart.
+    if(bandPanel.parentElement!==host)host.appendChild(bandPanel);
+    return bandPanel;
+  }
+  // Hover the "CEX median" legend entry -> reveal the band slider anchored beneath it. Re-wired after
   // each live re-render (Plotly rebuilds the legend); the poll pauses while the panel is open (bandOpen).
   function wireCexBandLegend(chart){
     if(viewMode==='depth'||!chart||!chart.querySelectorAll)return;
     const p=ensureBandPanel();if(!p)return;let target=null;
     chart.querySelectorAll('.legend .traces').forEach(n=>{const txt=n.querySelector('.legendtext');if(txt&&txt.textContent.trim()==='CEX median')target=n;});
     if(!target||target._cexWired)return;target._cexWired=true;target.style.cursor='ns-resize';
-    target.addEventListener('mouseenter',()=>{clearTimeout(bandHideTO);bandOpen=true;const r=target.getBoundingClientRect();p.hidden=false;p.style.left=Math.max(8,Math.min(r.left,window.innerWidth-p.offsetWidth-8))+'px';p.style.top=(r.bottom+6)+'px';});
+    target.addEventListener('mouseenter',()=>{clearTimeout(bandHideTO);bandOpen=true;ensureBandPanel();const r=target.getBoundingClientRect();p.hidden=false;p.style.left=Math.max(8,Math.min(r.left,window.innerWidth-p.offsetWidth-8))+'px';p.style.top=(r.bottom+6)+'px';});
     target.addEventListener('mouseleave',()=>{clearTimeout(bandHideTO);bandHideTO=setTimeout(()=>{p.hidden=true;bandOpen=false;},260);});
   }
   async function pollPrice(){
@@ -367,6 +417,7 @@
     const panel=document.querySelector('.chart-panel');if(panel)panel.classList.toggle('fullscreen',on);
     document.body.classList.toggle('chart-fs',on);
     const b=$('fullscreen');if(b){b.textContent=on?'⤡':'⤢';b.setAttribute('aria-pressed',String(on));}
+    if(bandPanel)ensureBandPanel();   // reparent into fullscreenElement / .chart-panel
     requestAnimationFrame(()=>{if($('chart').data)render();});   // #chart (flex:1) now fills the screen
   }
   function toggleFullscreen(){
@@ -682,7 +733,7 @@
     document.querySelector('main').addEventListener('click',event=>{if(transitioning&&event.target!==sel){event.preventDefault();event.stopImmediatePropagation();}},true);
     $('pair').title='Funded order count and buy/sell volume (USDC-equivalent) for each asset’s default quote view. Buy/Sell include remaining scheduled TWAP flow on their side; the TWAPs column is the separate schedule count.';
     $('pair').addEventListener('change',selectPair);bindTokenPicker();
-    if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;livePriceRange=null;const liveCtl=viewMode==='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=liveCtl;if($('fillFilter'))$('fillFilter').hidden=liveCtl;if($('fillColorFilter'))$('fillColorFilter').hidden=liveCtl;if(viewMode==='depth')stopPricePoll();else startPricePoll();render();updateURL();});
+    if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;livePriceRange=null;const liveCtl=viewMode==='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=liveCtl;if($('fillFilter'))$('fillFilter').hidden=liveCtl;if($('fillColorFilter'))$('fillColorFilter').hidden=liveCtl;if(liveCtl&&bandPanel){bandPanel.hidden=true;bandOpen=false;}if(viewMode==='depth')stopPricePoll();else startPricePoll();render();updateURL();});
     if($('fillColor'))$('fillColor').addEventListener('change',()=>{fillColor=$('fillColor').value;if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});
     if($('fillTop')){let fillRAF;$('fillTop').addEventListener('input',()=>{fillTop=+$('fillTop').value;if($('fillTopVal'))$('fillTopVal').textContent=fillTop;cancelAnimationFrame(fillRAF);fillRAF=requestAnimationFrame(()=>{if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});});}
     if($('priceRange'))$('priceRange').addEventListener('change',()=>{priceRange=$('priceRange').value;livePriceRange=null;if(viewMode!=='depth')pollPrice();updateURL();});
