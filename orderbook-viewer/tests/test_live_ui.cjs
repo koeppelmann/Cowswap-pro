@@ -611,8 +611,15 @@ test('multi-token live views support WBTC/COW/LINK with per-token fetches, adapt
   // Integer trailing zeros must NOT be stripped ("200k" not "2k", "100" not "1")
   assert.match(cow200k[0], /Bought 200k COW.*with 20k USDC/);
   assert.match(cow100[0], /Bought 100 COW.*with 100 USDC/);
+  // Sell fill with null solver falls back to shortened solverAddr instead of 'unknown'
   const sellDots = chart.data.find(t => t.name === 'Sell fills');
   assert.match(sellDots.customdata[0][0], /Sold 25\.2k COW.*for 2\.1k frxUSD/);
+  h.api.setState({
+    settleData: {trades: [{t: now - 600_000, side: 'sell', exec: 0.0844, limit: 0.0836, vol: 2126, quote: 'USDC', uid: '0xunreg', solver: null, solverAddr: '0x1234567890abcdef1234567890abcdef12345678'}]},
+  });
+  h.api.renderLive();
+  const unregSell = chart.data.find(t => t.name === 'Sell fills');
+  assert.match(unregSell.customdata[0][0], /Solver<\/span> 0x1234…5678/);
 
   // Non-live token returns false
   h.context.document.getElementById('pair').value = 'obscure';

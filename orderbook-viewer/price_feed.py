@@ -45,6 +45,8 @@ UNI_POLL_EVERY = 4.0     # check for a new Ethereum block every ~4s
 
 # CoW settlements (GPv2) for supported mainnet tokens/stable, over a rolling 24h window.
 SETTLEMENT = '0x9008D19f58AAbD9eD0D60971565AA8510560ab41'   # same address on every CoW chain
+# CoW FlashLoanRouter (same CREATE2 address across chains); emits Settlement(realSolver) before GPv2Settlement.
+FLASHLOAN_ROUTER = '0x9da8b48441583a2b93e2ef8213aad0ec0b392c69'
 # keccak256("Trade(address,address,address,uint256,uint256,uint256,bytes)")
 TRADE_TOPIC = '0xa07a543ab8a018198e99ca0184c93fe9050a79400a0a723441f84de1d972cc17'
 # keccak256("Settlement(address)") — carries the solver that settled the batch (indexed).
@@ -200,7 +202,7 @@ for _cfg in L2_CHAINS.values():
     for _sym, _dec in _cfg['stables'].values():
         QUOTE_DEC_BY_SYM[_sym] = _dec
 QUOTE_DEC_BY_SYM.update({'ETH': 18, 'WETH': 18})
-SETTLE_SCHEMA = 2                # bump triggers one-time 24h rescan when coverage expands
+SETTLE_SCHEMA = 3                # bump triggers one-time 24h rescan when coverage/solver parsing expands
 SETTLE_EVERY = 15.0              # steady-state scan for new settlements every ~15s
 SETTLE_BACKFILL_EVERY = 2.0      # shorter cadence while backfilling older 24h history
 SETTLE_LOOKBACK_FAST = 320       # blocks (~1h) scanned immediately on first run
@@ -406,7 +408,7 @@ def _history(symbol='ETHUSDT'):
 
 def _settlement_logs(url, frm, to, topics=None):
     return _rpc_call(url, 'eth_getLogs', [{
-        'address': SETTLEMENT,
+        'address': [SETTLEMENT, FLASHLOAN_ROUTER],
         'topics': topics or [TRADE_TOPIC],
         'fromBlock': hex(frm),
         'toBlock': hex(to),
@@ -580,10 +582,19 @@ def _scan_settlement_chunks(rpc, frm, to, settles, seen, by_uid, block_ts, lates
 
 
 def _ingest_logs(logs, new_trades, seen, by_uid, block_ts, decode_fn=_decode_trade):
-    solver_of = {lg['transactionHash']: '0x' + lg['topics'][1][-40:].lower()
-                 for lg in logs if lg.get('topics') and lg['topics'][0] == SETTLE_TOPIC}
+    solver_of = {}
+    for lg in logs:
+        if lg.get('topics') and lg['topics'][0] == SETTLE_TOPIC:
+            txh = lg['transactionHash']
+            addr = '0x' + lg['topics'][1][-40:].lower()
+            # FlashLoanRouter emits Settlement(realSolver) alongside GPv2Settlement's
+            # Settlement(FLASHLOAN_ROUTER) — always prefer the real solver over the router.
+            if txh not in solver_of or (solver_of[txh] == FLASHLOAN_ROUTER and addr != FLASHLOAN_ROUTER):
+                solver_of[txh] = addr
     for lg in logs:
         if not lg.get('topics') or lg['topics'][0] != TRADE_TOPIC:
+            continue
+        if lg.get('address') and lg['address'].lower() != SETTLEMENT.lower():
             continue
         t = decode_fn(lg)
         if not t:
@@ -598,8 +609,9 @@ def _ingest_logs(logs, new_trades, seen, by_uid, block_ts, decode_fn=_decode_tra
         if t['uid'] in seen:                                  # reloaded/known -> backfill solver & blk only
             ex = by_uid.get(t['uid'])
             if ex:
-                if not ex.get('solverAddr'):
-                    ex['solverAddr'] = solver_of.get(lg['transactionHash'])
+                cand = solver_of.get(lg['transactionHash'])
+                if cand and (not ex.get('solverAddr') or (ex.get('solverAddr') == FLASHLOAN_ROUTER and cand != FLASHLOAN_ROUTER)):
+                    ex['solverAddr'] = cand
                 if not ex.get('blk'):
                     ex['blk'] = t['blk']
             continue
@@ -790,7 +802,8 @@ def main():
     block_ts = {}          # block number -> ms
     scan_state = {'last': 0, 'earliest': 0}
     solvers_by_chain = {}  # chain_id -> {solver address (lowercase) -> display name}
-    solver_names = {}      # mainnet solver map (chain 1)
+    solvers_any = {}       # cross-chain fallback for solvers reusing their EOA across chains
+    solver_names = {}      # mainnet solver map (chain 1 + cross-chain fallback)
 
     # Reload prior history so a restart never starts any token's chart blank.
     all_settle_files = all((out_dir / f'{t["id"]}-settlements.json').exists() for t in TOKENS)
@@ -852,7 +865,9 @@ def main():
         return _eth_usd_at(t_ms, cex_snap, d1)
 
     def write_settlements(now, latest):
-        return step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_state, solver_names, settle_out, eth_usd_fn=eth_usd_lookup)
+        with lock:
+            smap = dict(solver_names)
+        return step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_state, smap, settle_out, eth_usd_fn=eth_usd_lookup)
 
     def hist_worker():
         bn_syms = sorted({t['binance'] for t in PRICE_TOKENS if t.get('binance')})
@@ -900,17 +915,22 @@ def main():
         try:
             fresh = _cms_solvers_by_chain()
             if fresh:
+                merged_any = {}
+                for cid in sorted(fresh):
+                    merged_any.update(fresh[cid])
+                if 1 in fresh:
+                    merged_any.update(fresh[1])
                 with lock:
+                    solvers_any.clear(); solvers_any.update(merged_any)
                     for cid, smap in fresh.items():
                         solvers_by_chain.setdefault(cid, {}).clear()
                         solvers_by_chain[cid].update(smap)
-                    if 1 in fresh:
-                        solver_names.clear(); solver_names.update(fresh[1])
+                    solver_names.clear(); solver_names.update({**merged_any, **fresh.get(1, {})})
         except Exception:
             pass
 
     def settle_worker():
-        last_solvers = 0.0
+        last_solvers = time.time() if solvers_any else 0.0
         while True:
             if time.time() - last_solvers >= SOLVERS_EVERY:
                 refresh_solvers()
@@ -965,9 +985,9 @@ def main():
             chains[net] = (cfg, c_rpc, c_dir / f"{cfg['tokens'][0]['id']}-settlements.json", c_settles, c_seen, c_by_uid, c_bts, c_scan)
         if not chains:
             return
-        last_solvers = 0.0
+        last_solvers = time.time() if solvers_any else 0.0
         while True:
-            if not rpc and time.time() - last_solvers >= SOLVERS_EVERY:
+            if (not rpc or not solvers_any) and time.time() - last_solvers >= SOLVERS_EVERY:
                 refresh_solvers()
                 last_solvers = time.time()
             any_catching_up = False
@@ -977,13 +997,14 @@ def main():
                     blk = int(blk_hex, 16) if blk_hex else 0
                     if blk:
                         with lock:
-                            smap = dict(solvers_by_chain.get(cfg['chain_id'], {}))
+                            smap = {**solvers_any, **solvers_by_chain.get(cfg['chain_id'], {})}
                         if step_settlements(c_rpc, int(time.time() * 1000), blk, c_settles, c_seen, c_by_uid, c_bts, c_scan, smap, c_out, eth_usd_fn=eth_usd_lookup, chain_cfg=cfg):
                             any_catching_up = True
                 except Exception:
                     pass
             time.sleep(SETTLE_BACKFILL_EVERY if any_catching_up else SETTLE_EVERY)
 
+    refresh_solvers()
     threading.Thread(target=hist_worker, name='price-hist', daemon=True).start()
     if rpc:
         threading.Thread(target=uni_worker, name='price-uni', daemon=True).start()
