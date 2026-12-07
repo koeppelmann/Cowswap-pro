@@ -1,6 +1,7 @@
-"""Static research reports with a paced same-origin snapshot-refresh request."""
+"""Static research reports with gzip/ETag caching and a paced same-origin snapshot-refresh request."""
 import argparse
 from functools import partial
+import gzip
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -13,7 +14,17 @@ from run import ALIASES
 
 NETWORKS=set(networks.ORDER)
 HASHED_ASSET=re.compile(r'\.[0-9a-f]{12}\.(?:js|css)$')
+COMPRESSIBLE=re.compile(r'\.(?:json|js|css|html|svg)$',re.I)
 LOOPBACK_HOSTS={'127.0.0.1','localhost','::1','[::1]'}
+GZIP_MIN_BYTES=1024
+
+
+class ReportServer(ThreadingHTTPServer):
+    daemon_threads=True
+
+    def finish_request(self,request,client_address):
+        request.settimeout(30)
+        super().finish_request(request,client_address)
 
 
 class ReportHandler(SimpleHTTPRequestHandler):
@@ -31,17 +42,21 @@ class ReportHandler(SimpleHTTPRequestHandler):
         return None
 
     def _is_refresh(self):
-        parts=urlsplit(self.path).path.strip('/').split('/')
-        return 2<=len(parts)<=3 and parts[0] in ALIASES and parts[-1]=='refresh'
+        return self._refresh_target() is not None
+
+    def send_response(self,code,message=None):
+        self._status_code=code
+        super().send_response(code,message)
 
     def end_headers(self):
         self.send_header('X-Content-Type-Options','nosniff')
+        status=getattr(self,'_status_code',200)
         if self.command in ('GET','HEAD'):
             path=urlsplit(self.path).path
-            if HASHED_ASSET.search(path):
+            if 200<=status<300 and HASHED_ASSET.search(path):
                 self.send_header('Cache-Control','public, max-age=31536000, immutable')
             elif not getattr(self,'_cache_control_sent',False):
-                self.send_header('Cache-Control','no-cache')
+                self.send_header('Cache-Control','no-store' if status>=400 else 'no-cache')
         super().end_headers()
 
     def list_directory(self,path):
@@ -57,7 +72,9 @@ class ReportHandler(SimpleHTTPRequestHandler):
         self.send_header('Content-Length',str(len(raw)))
         self.send_header('Connection','close')
         if status==429:self.send_header('Retry-After',str(data['retry_after']))
-        self.end_headers();self.wfile.write(raw);self.close_connection=True
+        self.end_headers()
+        if self.command!='HEAD':self.wfile.write(raw)
+        self.close_connection=True
 
     def _refresh_allowed(self):
         # The refresh POST must come from the viewer page itself (not a cross-site
@@ -69,15 +86,60 @@ class ReportHandler(SimpleHTTPRequestHandler):
         # direct Host is loopback.
         origin=self.headers.get('Origin')
         if not origin:return False
-        parsed=urlsplit(origin)
+        try:parsed=urlsplit(origin)
+        except ValueError:return False
         if parsed.scheme not in ('http','https') or not parsed.netloc:return False
         allowed=os.environ.get('VIEWER_PUBLIC_ORIGIN')
         if allowed and origin==allowed:return True
         direct_host=self.headers.get('Host','').split(',')[0].strip()
         forwarded=self.headers.get('X-Forwarded-Host','').split(',')[0].strip()
-        direct_name=urlsplit('http://'+direct_host).hostname if direct_host else None
+        try:direct_name=urlsplit('http://'+direct_host).hostname if direct_host else None
+        except ValueError:return False
         host=forwarded if (forwarded and direct_name in LOOPBACK_HOSTS) else direct_host
         return bool(host) and parsed.netloc==host
+
+    def _serve_static(self,head_only=False):
+        local=self.translate_path(self.path)
+        if os.path.isdir(local):
+            for idx in ('index.html','index.htm'):
+                cand=os.path.join(local,idx)
+                if os.path.isfile(cand):
+                    if not urlsplit(self.path).path.endswith('/'):
+                        return False
+                    local=cand;break
+            else:
+                return False
+        if not os.path.isfile(local):
+            return False
+        try:
+            st=os.stat(local)
+        except OSError:
+            return False
+        etag=f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        inm=self.headers.get('If-None-Match','')
+        if etag in inm:
+            self.send_response(304)
+            self.send_header('ETag',etag)
+            self.send_header('Vary','Accept-Encoding')
+            self.end_headers()
+            return True
+        accept_enc=self.headers.get('Accept-Encoding','')
+        use_gzip='gzip' in accept_enc.lower() and st.st_size>=GZIP_MIN_BYTES and bool(COMPRESSIBLE.search(local))
+        try:
+            raw=Path(local).read_bytes()
+        except OSError:
+            return False
+        payload=gzip.compress(raw,compresslevel=5) if use_gzip else raw
+        self.send_response(200)
+        self.send_header('Content-Type',self.guess_type(local))
+        self.send_header('ETag',etag)
+        self.send_header('Vary','Accept-Encoding')
+        if use_gzip:self.send_header('Content-Encoding','gzip')
+        self.send_header('Content-Length',str(len(payload)))
+        self.send_header('Last-Modified',self.date_time_string(st.st_mtime))
+        self.end_headers()
+        if not head_only:self.wfile.write(payload)
+        return True
 
     def do_POST(self):
         target=self._refresh_target()
@@ -94,11 +156,13 @@ class ReportHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         self._cache_control_sent=False
         if self._is_refresh():self.reply(405,{'status':'post_required'});return
+        if self._serve_static(head_only=False):return
         super().do_GET()
 
     def do_HEAD(self):
         self._cache_control_sent=False
         if self._is_refresh():self.reply(405,{'status':'post_required'});return
+        if self._serve_static(head_only=True):return
         super().do_HEAD()
 
 
@@ -110,7 +174,7 @@ def main():
     parser.add_argument('--cache-root',type=Path,required=True)
     args=parser.parse_args();os.umask(0o002)
     handler=partial(ReportHandler,directory=str(args.directory),refresh_root=args.cache_root)
-    ThreadingHTTPServer((args.bind,args.port),handler).serve_forever()
+    ReportServer((args.bind,args.port),handler).serve_forever()
 
 
 if __name__=='__main__':main()

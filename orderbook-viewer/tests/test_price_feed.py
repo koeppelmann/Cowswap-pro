@@ -125,7 +125,7 @@ class PriceFeedTests(unittest.TestCase):
 
         limit_calls = []
 
-        def fake_limit(uid, side, dec):
+        def fake_limit(uid, side, dec, base_dec=18):
             limit_calls.append(uid)
             return 1960.0
 
@@ -171,13 +171,66 @@ class PriceFeedTests(unittest.TestCase):
 
         # Verify _backfill_limits prioritizes largest trade volume first
         order = []
-        with patch.object(price_feed, '_order_limit', side_effect=lambda u, s, d: (order.append(u), 2000.0)[1]):
+        with patch.object(price_feed, '_order_limit', side_effect=lambda u, s, d, bdec=18: (order.append(u), 2000.0)[1]):
             price_feed._backfill_limits([
                 {'uid': 'small', 'side': 'buy', 'vol': 100, 'dec': 6},
                 {'uid': 'huge', 'side': 'sell', 'vol': 500_000, 'dec': 6},
                 {'uid': 'mid', 'side': 'buy', 'vol': 25_000, 'dec': 6},
             ], batch=2)
         self.assertEqual(set(order), {'huge', 'mid'})
+
+    def test_cex_medians_batch_covers_9_tokens_and_tolerates_exchange_failure(self):
+        bn_res = {
+            'ETHUSDT': 1460.0, 'BTCUSDT': 47740.0, 'LINKUSDT': 7.48, 'AAVEUSDT': 85.3,
+            'COWUSDT': 0.0857, 'UNIUSDT': 3.946, 'LDOUSDT': 0.1989, 'PAXGUSDT': 3758.0,
+        }
+        cb_res = {
+            'ETH': 1459.0, 'BTC': 47700.0, 'LINK': 7.47, 'AAVE': 85.1,
+            'COW': 0.0855, 'UNI': 3.940, 'LDO': 0.1981, 'PAXG': 3754.0,
+        }
+        with patch.object(price_feed, '_binance_batch', return_value=bn_res), \
+             patch.object(price_feed, '_coinbase_batch', return_value=cb_res), \
+             patch.object(price_feed, '_kraken_batch', side_effect=RuntimeError('kraken down')), \
+             ThreadPoolExecutor(max_workers=3) as pool:
+            meds = price_feed._cex_medians_batch(pool)
+        self.assertGreaterEqual(len(meds), 9)
+        self.assertEqual(meds['eth'], (1459.5, 2))
+        self.assertEqual(meds['wbtc'], (47720.0, 2))
+        self.assertEqual(meds['cbbtc'], (47720.0, 2))
+        self.assertEqual(meds['cow'], (0.0856, 2))
+        self.assertEqual(meds['paxg'], (3756.0, 2))
+
+    def test_multi_token_trade_decoding_and_rpc_failure_backoff(self):
+        usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+        wbtc = price_feed.TOKEN_BY_ID['wbtc']['addr']
+        cow = price_feed.TOKEN_BY_ID['cow']['addr']
+        w = lambda n: f'{n:064x}'
+        wa = lambda a: a[2:].rjust(64, '0')
+        uid1 = bytes([0x33]) * 56
+        uid2 = bytes([0x44]) * 56
+        # Buy 0.5 WBTC (8 decimals) for 25,000 USDC -> $50,000 / WBTC
+        wbtc_data = '0x' + wa(usdc) + wa(wbtc) + w(25_000 * 10**6) + w(5 * 10**7) + w(0) + w(6 * 32) + w(len(uid1)) + uid1.hex()
+        dec_wbtc = price_feed._decode_trade({'data': wbtc_data, 'blockNumber': hex(20_000_000)})
+        self.assertEqual(dec_wbtc['token'], 'wbtc')
+        self.assertEqual(dec_wbtc['exec'], 50000.0)
+        self.assertEqual(dec_wbtc['bdec'], 8)
+        # Sell 10,000 COW (18 decimals) for 855 USDC -> $0.0855 / COW
+        cow_data = '0x' + wa(cow) + wa(usdc) + w(10_000 * 10**18) + w(855 * 10**6) + w(0) + w(6 * 32) + w(len(uid2)) + uid2.hex()
+        dec_cow = price_feed._decode_trade({'data': cow_data, 'blockNumber': hex(20_000_001)})
+        self.assertEqual(dec_cow['token'], 'cow')
+        self.assertEqual(dec_cow['exec'], 0.0855)
+        self.assertEqual(dec_cow['side'], 'sell')
+
+        # Persistent RPC failure returns False (backs off from 2s to 15s cadence)
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(price_feed, '_settlement_logs', side_effect=RuntimeError('rpc down')):
+            out_path = Path(td) / 'eth-settlements.json'
+            catching_up = price_feed.step_settlements(
+                'http://rpc.invalid', 1_800_000_000_000, 20_010_000, [], set(), {}, {}, {'last': 0, 'earliest': 0}, {}, out_path
+            )
+            self.assertFalse(catching_up)
+            self.assertTrue((Path(td) / 'wbtc-settlements.json').exists())
+            self.assertTrue((Path(td) / 'cow-settlements.json').exists())
 
 
 if __name__ == '__main__':

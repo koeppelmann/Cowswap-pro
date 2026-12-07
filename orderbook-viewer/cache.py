@@ -56,14 +56,18 @@ class RefreshRequests:
             pending=self.root/'refresh-request.json'
             if pending.exists():return 202,{'status':'queued'}
             state=self.root/'request-state.json'
-            last=json.loads(state.read_bytes()).get('last_request',0) if state.exists() else 0
+            try:last=float(json.loads(state.read_bytes()).get('last_request',0)) if state.exists() else 0
+            except (OSError,ValueError,TypeError):last=0
             now=time.time();remaining=self.cooldown_seconds-(now-last)
             if remaining>0:return 429,{'status':'cooldown','retry_after':max(1,int(remaining+0.999))}
             raw=(json.dumps({'last_request':now})+'\n').encode()
             for destination in (state,pending):
                 temporary=destination.with_name(destination.name+'.'+uuid.uuid4().hex+'.tmp')
-                with temporary.open('xb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
-                os.replace(temporary,destination)
+                try:
+                    with temporary.open('xb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
+                    os.replace(temporary,destination)
+                finally:
+                    temporary.unlink(missing_ok=True)
             return 202,{'status':'queued'}
 
     def consume(self):
@@ -118,8 +122,11 @@ class SnapshotCache:
 
     def _atomic(self,path,raw):
         temporary=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
-        with temporary.open('xb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
-        os.replace(temporary,path)
+        try:
+            with temporary.open('xb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
+            os.replace(temporary,path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def status(self):
         state=dict(self._state)
@@ -148,9 +155,15 @@ class SnapshotCache:
             raw=(json.dumps(book,separators=(',',':'))+'\n').encode();digest=hashlib.sha256(raw).hexdigest()
             target=self.root/'snapshots'/(str(int(time.time()))+'-'+digest[:16]+'.json')
             self._atomic(target,raw)
-            link=self.outdir/('book-'+uuid.uuid4().hex+'.tmp');link.symlink_to(target.resolve());os.replace(link,self.outdir/'orderbook.json')
+            link=self.outdir/('book-'+uuid.uuid4().hex+'.tmp')
+            try:
+                link.symlink_to(target.resolve());os.replace(link,self.outdir/'orderbook.json')
+            finally:
+                link.unlink(missing_ok=True)
             self._state.update(last_success=time.time(),snapshot_id=digest,generated_at=book.get('generated_at'),last_error=None,summary=book.get('summary'))
-            for path in sorted((self.root/'snapshots').glob('*.json'),key=lambda p:p.stat().st_mtime,reverse=True)[24:]:path.unlink()
+            active_target=target.resolve()
+            for path in sorted((self.root/'snapshots').glob('*.json'),key=lambda p:p.stat().st_mtime,reverse=True)[24:]:
+                if path.resolve()!=active_target:path.unlink(missing_ok=True)
             return True
         except Exception as error:
             self._state['last_error']=type(error).__name__
@@ -161,13 +174,15 @@ class SnapshotCache:
             print(f'[cache:{self.root.name}] refresh failed: {detail}',file=sys.stderr,flush=True)
             return False
         finally:
-            if work is not None:shutil.rmtree(work,ignore_errors=True)
-            # Release refresh.lock BEFORE clearing refreshing/writing status.json so any
-            # concurrent reload request that observes refreshing=False can immediately
-            # queue refresh-request.json instead of racing the lock and being dropped.
-            lock.close()
-            if locked:self._state['refreshing']=False;self._write_state()
-            self._lock.release()
+            try:
+                if work is not None:shutil.rmtree(work,ignore_errors=True)
+                # Release refresh.lock BEFORE clearing refreshing/writing status.json so any
+                # concurrent reload request that observes refreshing=False can immediately
+                # queue refresh-request.json instead of racing the lock and being dropped.
+                lock.close()
+                if locked:self._state['refreshing']=False;self._write_state()
+            finally:
+                self._lock.release()
 
     def start(self,initial_delay=0):
         if self._thread and self._thread.is_alive():return

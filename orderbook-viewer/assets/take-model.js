@@ -4,7 +4,7 @@
   const ceil=(n,d)=>(n+d-1n)/d;
   function atoms(value){if(!/^\d+$/.test(String(value)))throw Error('Invalid integer amount');return BigInt(value);}
   function formatAtoms(value,decimals){const n=atoms(value);if(!Number.isInteger(decimals)||decimals<0||decimals>36)throw Error('Invalid decimals');if(!decimals)return n.toString();const s=n.toString().padStart(decimals+1,'0'),fraction=s.slice(-decimals).replace(/0+$/,'');return s.slice(0,-decimals)+(fraction?'.'+fraction:'');}
-  function parseAtoms(value,decimals){const s=String(value).trim();if(!/^\d+(\.\d*)?$/.test(s))throw Error('Enter a nonnegative decimal amount');const [whole,fraction='']=s.split('.');if(fraction.length>decimals)throw Error('Too many decimal places');return(BigInt(whole)*10n**BigInt(decimals)+BigInt(fraction.padEnd(decimals,'0')||'0')).toString();}
+  function parseAtoms(value,decimals){if(!Number.isInteger(decimals)||decimals<0||decimals>36)throw Error('Invalid decimals');const s=String(value).trim();if(!/^(\d+(\.\d*)?|\.\d+)$/.test(s))throw Error('Enter a nonnegative decimal amount');const [whole='',fraction='']=s.split('.');if(fraction.length>decimals)throw Error('Too many decimal places');return(BigInt(whole||'0')*10n**BigInt(decimals)+BigInt(fraction.padEnd(decimals,'0')||'0')).toString();}
   function buildCowUrl(result,chainId){if(!result.enabled)return null;const q=new URLSearchParams({sellAmount:result.sellAmount,buyAmount:result.buyAmount,orderKind:'sell'});return 'https://swap.cow.fi/#/'+(chainId||1)+'/limit/'+result.sellToken+'/'+result.buyToken+'?'+q;}
   function buildCounterOrder(row,{metadata,overlapBps=0,extraSellAtoms='0',makerFeeBps=0,counterFeeBps=0,bufferBps=0,now=Date.now()/1000,chainId=1}){
     const no=reason=>({enabled:false,reason});

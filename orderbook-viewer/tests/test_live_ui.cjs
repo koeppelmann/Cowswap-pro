@@ -85,7 +85,7 @@ function harness() {
   updateVisibleCount = () => {};
   bindChartHandlers = () => {};
   window.test = {
-    loadNetwork, pollSnapshot, pollPrice, renderLive, handleLiveZoom, highlightOrder, priceSeriesLines, escHtml, ensureBandPanel, ensureFillsPopover, updateLiveChrome,
+    loadNetwork, pollSnapshot, pollPrice, renderLive, handleLiveZoom, highlightOrder, priceSeriesLines, escHtml, ensureBandPanel, ensureFillsPopover, updateLiveChrome, livePair, livePairId, resetLiveData,
     setState(s) {
       if ('NET' in s) NET = s.NET;
       if ('data' in s) data = s.data;
@@ -95,6 +95,8 @@ function harness() {
       if ('histData' in s) histData = s.histData;
       if ('settleData' in s) settleData = s.settleData;
       if ('hoverActive' in s) hoverActive = s.hoverActive;
+      if ('chartDragging' in s) chartDragging = s.chartDragging;
+      if ('wheelActiveUntil' in s) wheelActiveUntil = s.wheelActiveUntil;
       if ('fillColor' in s) fillColor = s.fillColor;
       if ('fillTop' in s) fillTop = s.fillTop;
       if ('cexBandBps' in s) cexBandBps = s.cexBandBps;
@@ -103,7 +105,7 @@ function harness() {
       if ('liveCommonCache' in s) liveCommonCache = s.liveCommonCache;
       if ('liveLegendVis' in s) liveLegendVis = s.liveLegendVis;
     },
-    getState: () => ({viewMode, priceRange, lastSnapshotId, livePriceRange, commonCalls: window.__commonCalls || 0}),
+    getState: () => ({viewMode, priceRange, lastSnapshotId, livePriceRange, commonCalls: window.__commonCalls || 0, priceData}),
   };
 })();`
   );
@@ -521,4 +523,81 @@ test('24h view plots fills across full 24h window, extends ETH/USD to latest liv
   assert.notEqual(buyDots.customdata[2][7], '—');
   // Backfilling indicator shown cleanly in popover stats
   assert.match(h.context.document.getElementById('liveFillStats').textContent, /loading 24h/);
+});
+
+test('multi-token live views support WBTC/COW/LINK with per-token fetches, adaptive formatting, and epoch guard on switch', async () => {
+  const h = harness();
+  const now = 2_000_000_000_000;
+  const book = {
+    pairs: [
+      {id: 'eth', base_symbol: 'ETH', modes: {enriched: {normalized_orders: []}}},
+      {id: 'wbtc', base_symbol: 'WBTC', modes: {enriched: {normalized_orders: []}}},
+      {id: 'cow', base_symbol: 'COW', modes: {enriched: {normalized_orders: []}}},
+      {id: 'obscure', base_symbol: 'OBS', modes: {enriched: {normalized_orders: []}}},
+    ],
+    metadata: {},
+  };
+  h.nodes.set('pair', Object.assign(h.context.document.getElementById('pair'), {value: 'wbtc'}));
+  h.api.setState({NET: mainnet, data: book, viewMode: 'htime', priceRange: '24h'});
+  assert.equal(h.api.livePair(), true);
+  assert.equal(h.api.livePairId(), 'wbtc');
+
+  // Poll fetches wbtc-specific endpoints and discards stale responses if token switches mid-flight
+  const pWbtc = h.api.pollPrice();
+  assert.ok(h.pending.some(r => r.url === 'price/wbtc.json'));
+  assert.ok(h.pending.some(r => r.url === 'price/wbtc-settlements.json'));
+  // Switch to COW before WBTC poll resolves -> epoch advances, stale WBTC data ignored!
+  h.context.document.getElementById('pair').value = 'cow';
+  h.api.resetLiveData();
+  h.pending.findLast(r => r.url === 'price/wbtc.json').resolve({ok: true, json: async () => ({as_of: now, cex: [{t: now, p: 48000}], latest: {cex: 48000, t: now}})});
+  h.pending.findLast(r => r.url === 'price/wbtc-settlements.json').resolve({ok: true, json: async () => ({trades: []})});
+  await pWbtc;
+  assert.equal(h.api.getState().priceData, null);
+
+  // Render COW 24h view with sub-$1 settlement -> verifies COW/USD series + adaptive precision
+  h.api.setState({
+    histData: {d1: [[now - 3600_000, 0.0850], [now, 0.0856]]},
+    settleData: {trades: [{t: now - 1800_000, side: 'buy', exec: 0.0855, limit: 0.0861, vol: 5000, quote: 'USDC', uid: '0xc0w', solver: 'Rizzolver'}]},
+  });
+  h.api.renderLive();
+  const chart = h.context.document.getElementById('chart');
+  assert.ok(chart.data.some(t => t.name === 'COW/USD'));
+  const buyDots = chart.data.find(t => t.name === 'Buy fills');
+  assert.equal(buyDots.customdata[0][0], 'Buy COW');
+  assert.match(buyDots.customdata[0][2], /\$0\.0855/); // NOT rounded to $0.09!
+
+  // Non-live token returns false
+  h.context.document.getElementById('pair').value = 'obscure';
+  assert.equal(h.api.livePair(), false);
+});
+
+test('zoom stability: htime keeps constant top margin, clamps price >= 0, sets uirevision, and pauses poll during drag/wheel', async () => {
+  const h = harness();
+  const now = 2_000_000_000_000;
+  const ethBook = {pairs: [{id: 'eth', base_symbol: 'ETH', modes: {enriched: {normalized_orders: []}}}], metadata: {}};
+  h.nodes.set('pair', Object.assign(h.context.document.getElementById('pair'), {value: 'eth'}));
+  h.api.setState({
+    NET: mainnet, data: ethBook, viewMode: 'htime', priceRange: '1h',
+    livePriceRange: [1990, 2010], // visible depth
+    priceData: {as_of: now, cex: [{t: now - 60_000, p: 2000}, {t: now, p: 2001}], latest: {cex: 2001, t: now}},
+  });
+  h.api.renderLive();
+  const lWithDepth = h.reactCalls.at(-1).layout;
+  assert.equal(lWithDepth.yaxis.minallowed, 0);
+  assert.ok(lWithDepth.uirevision);
+
+  // Zoom inside [1997, 2003] (0 visible depth) -> margin.t stays IDENTICAL (no 28px jump!)
+  h.api.setState({livePriceRange: [1997, 2003]});
+  h.api.renderLive({reuseCommon: true});
+  const lZeroDepth = h.reactCalls.at(-1).layout;
+  assert.equal(lZeroDepth.margin.t, lWithDepth.margin.t);
+
+  // Poll pauses re-render while dragging or wheeling
+  const before = h.reactCalls.length;
+  h.api.setState({chartDragging: true});
+  const p = h.api.pollPrice();
+  h.pending.findLast(r => r.url === 'price/eth.json').resolve({ok: true, json: async () => ({as_of: now + 1500, cex: [{t: now + 1500, p: 2002}], latest: {cex: 2002, t: now + 1500}})});
+  h.pending.findLast(r => r.url === 'price/eth-settlements.json').resolve({ok: true, json: async () => ({trades: []})});
+  await p;
+  assert.equal(h.reactCalls.length, before);
 });

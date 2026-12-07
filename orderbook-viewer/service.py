@@ -17,8 +17,11 @@ def write_manifest(public,order):
 
 def _atomic(path,raw):
     tmp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
-    with tmp.open('xb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
-    os.replace(tmp,path)
+    try:
+        with tmp.open('xb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
+        os.replace(tmp,path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def install_assets(public):
@@ -60,12 +63,14 @@ class Collectors:
                                        refresh_seconds=refresh_seconds) for net in order}
 
     def start(self):
-        # Stagger first collections so seven networks don't hit RPCs + the shared CoW API
+        # Stagger first collections so networks don't hit RPCs + the shared CoW API
         # limiter all at once (which caused transient first-load failures).
         for index,cache in enumerate(self.caches.values()):cache.start(initial_delay=index*8)
 
     def stop(self):
-        for cache in self.caches.values():cache.stop()
+        for cache in self.caches.values():cache._stop.set()
+        for cache in self.caches.values():
+            if cache._thread:cache._thread.join(timeout=10)
 
 
 def prepare_cache(root):
