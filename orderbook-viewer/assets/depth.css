@@ -76,3 +76,4 @@ main{max-width:1680px;padding:27px 32px 22px}header{margin-bottom:23px}h1{font-s
 .fs-btn:hover{border-color:#5c5c69}
 body.chart-fs{overflow:hidden}
 .chart-panel.fullscreen{position:fixed;inset:0;z-index:2000;height:auto;margin:0;border-radius:0;border:0;background:var(--panel)}
+.chart-panel:fullscreen{background:var(--panel)}

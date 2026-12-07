@@ -5,7 +5,7 @@
   // Multichain: all book/status/refresh fetches are prefixed with the selected network
   // (books live at <network>/…); explorer/swap links use that network's chain context.
   let NET=null,networkEpoch=0,networkController=null,transitioning=false,networkManifest=[],networkSummaries={};
-  let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,settleData=null,pricePollTimer=null,livePriceHalf=null,liveZoomRAF=0;
+  let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,settleData=null,pricePollTimer=null,livePriceHalf=null,liveZoomRAF=0,hoverActive=false,settleHoverTO=null;
   const FALLBACK_NET={key:'mainnet',label:'Ethereum',slug:'mainnet',chain_id:1,cow_explorer:'',token_explorer:'https://etherscan.io'};
   const api=(p,net=NET)=>(net?net.key+'/':'')+p;
   // Solana mints/accounts are case-sensitive base58 but the pipeline lowercases them; the
@@ -266,29 +266,36 @@
       const ssize=v=>Math.max(4,Math.min(20,Math.sqrt(Math.max(v,1))/12));
       const vfmt=v=>v>=1000?'$'+(v/1000).toFixed(v>=10000?0:1)+'k':'$'+Math.round(v);
       const tfmt=t=>new Date(t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+      const bps=(a,b)=>b?((a-b)/b*1e4>=0?'+':'')+((a-b)/b*1e4).toFixed(0)+' bps':'—';
+      const nearP=(arr,t)=>{if(!arr||!arr.length)return null;let best=arr[0],bd=Math.abs(arr[0].t-t);for(const d of arr){const dd=Math.abs(d.t-t);if(dd<bd){bd=dd;best=d;}}return best.p;};
+      const cexA=(priceData&&priceData.cex)||[],oncA=(priceData&&priceData.onchain)||[];
       for(const [sd,c,fc] of [['buy','#77c9a6','rgba(119,201,166,0.5)'],['sell','#dc9a94','rgba(220,154,148,0.45)']]){
         const fs=win.filter(s=>s.side===sd);if(!fs.length)continue;
-        const at=(price,t)=>horizontal?{x:t,y:price}:{x:price,y:t};   // price axis vs time axis
+        const grp='settle·'+sd,at=(price,t)=>horizontal?{x:t,y:price}:{x:price,y:t};   // price axis vs time axis
         const wx=[],wy=[];
         for(const s of fs){if(s.limit==null)continue;const a=at(s.exec,s.t),b=at(s.limit,s.t);wx.push(a.x,b.x,null);wy.push(a.y,b.y,null);}
-        if(wx.length)settleTr.push({x:wx,y:wy,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.3},opacity:0.65,hoverinfo:'skip',showlegend:false});
+        if(wx.length)settleTr.push({x:wx,y:wy,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.3},opacity:0.65,hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true,wh:true}});
         settleTr.push({x:fs.map(s=>at(s.exec,s.t).x),y:fs.map(s=>at(s.exec,s.t).y),xaxis:'x',yaxis:'y',mode:'markers',
-          marker:{symbol:horizontal?'line-ew-open':'line-ns-open',size:12,color:c,line:{color:c,width:1.7}},hoverinfo:'skip',showlegend:false});
+          marker:{symbol:horizontal?'line-ew-open':'line-ns-open',size:12,color:c,line:{color:c,width:1.7}},hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true}});
         settleTr.push({x:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).x),y:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).y),
-          xaxis:'x',yaxis:'y',mode:'markers',name:sd==='buy'?'Buy fills':'Sell fills',legendgroup:'settle·'+sd,meta:{settle:true},
+          xaxis:'x',yaxis:'y',mode:'markers',name:sd==='buy'?'Buy fills':'Sell fills',legendgroup:grp,meta:{settle:true},
           marker:{size:fs.map(s=>ssize(s.vol)),color:fc,line:{color:c,width:1.4}},
           customdata:fs.map(s=>{const imp=s.limit==null?null:(sd==='buy'?(s.limit-s.exec)/s.exec*1e4:(s.exec-s.limit)/s.exec*1e4);
             return [sd==='buy'?'Buy ETH':'Sell ETH',vfmt(s.vol),'$'+s.exec.toFixed(2),s.limit==null?'—':'$'+s.limit.toFixed(2),
-              imp==null?'':(imp>=0?'+':'')+imp.toFixed(0)+' bps vs limit',tfmt(s.t),s.uid];}),
-          hovertemplate:'<b>%{customdata[0]} · %{customdata[1]}</b><br>exec %{customdata[2]} · limit %{customdata[3]}'+
-            '<br><span style="color:#9a9aa6">%{customdata[4]} · %{customdata[5]} · click ↗ Explorer</span><extra></extra>'});
+              imp==null?'':(imp>=0?'+':'')+imp.toFixed(0)+' bps',tfmt(s.t),s.uid,
+              bps(s.exec,nearP(oncA,s.t)),bps(s.exec,nearP(cexA,s.t)),sd==='buy'?(s.quote+' → ETH'):('ETH → '+s.quote)];}),
+          hovertemplate:'<b>%{customdata[0]}</b> · %{customdata[9]} · %{customdata[1]}<br>exec %{customdata[2]} · limit %{customdata[3]} (%{customdata[4]} vs limit)'+
+            '<br>vs Uniswap mid %{customdata[7]} · vs CEX %{customdata[8]}<br><span style="color:#9a9aa6">%{customdata[5]} · click ↗ Explorer</span><extra></extra>'});
       }
     }
-    // Preserve each trace's show/hide across the live re-render so a legend click sticks (clicking a
-    // legend entry sets visible:'legendonly'; without this the next poll would reset it to visible).
-    const allTraces=[...depth,...price,...settleTr],prevVis={},cur=$('chart').data;
-    if(cur)for(const t of cur)if(t.name)prevVis[t.name]=t.visible;
-    for(const t of allTraces)if(t.name in prevVis&&prevVis[t.name]!==undefined)t.visible=prevVis[t.name];
+    // Preserve show/hide across the live re-render so a legend click sticks. Keep it per legend-group
+    // (settlement = whisker+tick+dot share a group) so toggling one legend entry hides the whole thing.
+    const allTraces=[...depth,...price,...settleTr],prevVis={},prevGrp={},cur=$('chart').data;
+    if(cur)for(const t of cur){if(t.name)prevVis[t.name]=t.visible;if(t.legendgroup&&t.name)prevGrp[t.legendgroup]=t.visible;}
+    for(const t of allTraces){
+      if(t.legendgroup&&t.legendgroup in prevGrp&&prevGrp[t.legendgroup]!==undefined)t.visible=prevGrp[t.legendgroup];
+      else if(t.name&&t.name in prevVis&&prevVis[t.name]!==undefined)t.visible=prevVis[t.name];
+    }
     const mobile=window.innerWidth<600,grid='#202027';
     const priceAx={title:{text:'Price · $ / '+symbol(),font:{size:11}},tickprefix:'$',tickformat:C.ref<0.001?'.3g':C.ref<10?',.4f':',.0f',showgrid:false,zeroline:false,range:priceRng,autorange:false};
     const timeAx={type:'date',gridcolor:grid,zeroline:false,fixedrange:true};
@@ -312,16 +319,21 @@
     if(['24h','7d','30d'].includes(priceRange)&&(!histData||Date.now()-histAt>60000)){
       try{const r=await fetch('price/eth-hist.json',{cache:'no-store'});if(r.ok){histData=await r.json();histAt=Date.now();}}catch{}
     }
-    if(viewMode!=='depth'&&livePair())renderLive();
+    if(viewMode!=='depth'&&livePair()&&!hoverActive)renderLive();   // pause re-render while a fill is hovered
   }
   function startPricePoll(){if(pricePollTimer)return;pollPrice();pricePollTimer=setInterval(pollPrice,1500);}
   function stopPricePoll(){if(pricePollTimer){clearInterval(pricePollTimer);pricePollTimer=null;}}
+  function fsApply(on){
+    const panel=document.querySelector('.chart-panel');if(panel)panel.classList.toggle('fullscreen',on);
+    document.body.classList.toggle('chart-fs',on);
+    const b=$('fullscreen');if(b){b.textContent=on?'⤡':'⤢';b.setAttribute('aria-pressed',String(on));}
+    requestAnimationFrame(()=>{if($('chart').data)render();});   // #chart (flex:1) now fills the screen
+  }
   function toggleFullscreen(){
     const panel=document.querySelector('.chart-panel');if(!panel)return;
-    const on=panel.classList.toggle('fullscreen');
-    document.body.classList.toggle('chart-fs',on);
-    const b=$('fullscreen');if(b){b.textContent=on?'⤡':'⤢';b.setAttribute('aria-pressed',on);}
-    requestAnimationFrame(()=>{if($('chart').data)render();});   // #chart (flex:1) now fills the viewport
+    if(document.fullscreenElement){(document.exitFullscreen?document.exitFullscreen():Promise.reject()).catch(()=>fsApply(false));return;}
+    if(panel.requestFullscreen)panel.requestFullscreen().catch(()=>fsApply(true));   // fallback to CSS overlay
+    else fsApply(!panel.classList.contains('fullscreen'));
   }
   // Live views: only the shared PRICE axis is user-zoomable. A zoom just sets the half-width of the
   // window; renderLive keeps it centered on the current Uniswap mid and rescales the depth axis to
@@ -419,6 +431,17 @@
     if(!chart.on||chartEventsBound)return;
     bindCompactHover(chart);
     chart.on('plotly_click',event=>{const point=event.points?.[0];if(point?.data?.meta?.settle){const u=point.customdata&&point.customdata[6];if(u)window.open(orderExplorer(u),'_blank','noopener');return;}if(point?.data?.meta?.twap){showTwap(point.data.meta.scheduleId);return;}const uid=point?.customdata?.[1];if(uid)showOrder(uid);});
+    // Hover a settlement → highlight it, fade the other fills. (Pause the live re-render meanwhile.)
+    chart.on('plotly_hover',event=>{const pt=event.points?.[0];if(!pt||!(pt.data.meta&&pt.data.meta.settle&&!pt.data.meta.deco))return;
+      clearTimeout(settleHoverTO);hoverActive=true;const idx=[],mop=[],op=[];
+      (chart.data||[]).forEach((t,i)=>{if(!(t.meta&&t.meta.settle))return;idx.push(i);
+        if(t.meta.deco){mop.push(0.12);op.push(0.12);}
+        else{const a=new Array(t.x.length).fill(0.16);if(i===pt.curveNumber)a[pt.pointNumber]=1;mop.push(a);op.push(1);}});
+      if(idx.length)Plotly.restyle(chart,{'marker.opacity':mop,opacity:op},idx);});
+    chart.on('plotly_unhover',()=>{if(!hoverActive)return;clearTimeout(settleHoverTO);
+      settleHoverTO=setTimeout(()=>{hoverActive=false;const idx=[],mop=[],op=[];
+        (chart.data||[]).forEach((t,i)=>{if(!(t.meta&&t.meta.settle))return;idx.push(i);mop.push(1);op.push(t.meta.deco?(t.meta.wh?0.65:1):1);});
+        if(idx.length)Plotly.restyle(chart,{'marker.opacity':mop,opacity:op},idx);},90);});
     chart.on('plotly_relayout',event=>{
       if(yClamp)return;
       if(viewMode!=='depth'){handleLiveZoom(chart,event);return;}
@@ -611,7 +634,8 @@
     if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;livePriceHalf=null;if($('priceRangeFilter'))$('priceRangeFilter').hidden=viewMode==='depth';if(viewMode==='depth')stopPricePoll();else startPricePoll();render();});
     if($('priceRange'))$('priceRange').addEventListener('change',()=>{priceRange=$('priceRange').value;livePriceHalf=null;if(viewMode!=='depth')pollPrice();});
     if($('fullscreen'))$('fullscreen').addEventListener('click',toggleFullscreen);
-    document.addEventListener('keydown',e=>{if(e.key==='Escape'&&document.querySelector('.chart-panel.fullscreen'))toggleFullscreen();});
+    document.addEventListener('fullscreenchange',()=>fsApply(document.fullscreenElement===document.querySelector('.chart-panel')));
+    document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!document.fullscreenElement&&document.querySelector('.chart-panel.fullscreen'))fsApply(false);});
     let fsRT;window.addEventListener('resize',()=>{if(document.querySelector('.chart-panel.fullscreen')){clearTimeout(fsRT);fsRT=setTimeout(()=>{if($('chart').data)render();},130);}});
     $('market').addEventListener('change',()=>{livePriceHalf=null;resetSelection();render();updateURL();});
     $('showUnfunded').addEventListener('change',()=>{bookView=null;highlightOrder(null);renderTable();});
