@@ -444,7 +444,7 @@
       const vfmt=v=>v>=1000?'$'+(v/1000).toFixed(v>=10000?0:1)+'k':'$'+Math.round(v);
       const qfmt=n=>{
         if(!Number.isFinite(n)||n<=0)return '';
-        const trim=s=>s.replace(/\.?0+$/,'');
+        const trim=s=>s.includes('.')?s.replace(/\.?0+$/,''):s;
         if(n>=1e9)return trim((n/1e9).toFixed(n>=1e10?0:1))+'B';
         if(n>=1e6)return trim((n/1e6).toFixed(n>=1e7?0:1))+'M';
         if(n>=1e3)return trim((n/1e3).toFixed(n>=1e5?0:1))+'k';

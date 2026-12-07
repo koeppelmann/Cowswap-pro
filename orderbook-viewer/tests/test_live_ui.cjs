@@ -565,6 +565,8 @@ test('multi-token live views support WBTC/COW/LINK with per-token fetches, adapt
     settleData: {trades: [
       {t: now - 1800_000, side: 'buy', exec: 0.0855, limit: 0.0861, vol: 5000, quote: 'USDC', uid: '0xc0w', solver: 'Rizzolver'},
       {t: now - 900_000, side: 'buy', exec: 0.082546, limit: 0.083136, vol: 14316, quote: 'WETH', quoteUsd: 1431.62, uid: '0xc0w_eth', solver: 'Rizzolver'},
+      {t: now - 700_000, side: 'buy', exec: 0.1, limit: 0.1, vol: 20000, quote: 'USDC', uid: '0xc0w_200k', solver: 'Rizzolver'},
+      {t: now - 650_000, side: 'buy', exec: 1, limit: 1, vol: 100, quote: 'USDC', uid: '0xc0w_100', solver: 'Rizzolver'},
       {t: now - 600_000, side: 'sell', exec: 0.0844, limit: 0.0836, vol: 2126, quote: 'frxUSD', uid: '0xc0w_sell', solver: 'Quasi'},
     ]},
   });
@@ -574,12 +576,17 @@ test('multi-token live views support WBTC/COW/LINK with per-token fetches, adapt
   const buyDots = chart.data.find(t => t.name === 'Buy fills');
   const cowUsdc = buyDots.customdata.find(c => c[6] === '0xc0w');
   const cowWeth = buyDots.customdata.find(c => c[6] === '0xc0w_eth');
-  assert.ok(cowUsdc && cowWeth);
+  const cow200k = buyDots.customdata.find(c => c[6] === '0xc0w_200k');
+  const cow100 = buyDots.customdata.find(c => c[6] === '0xc0w_100');
+  assert.ok(cowUsdc && cowWeth && cow200k && cow100);
   assert.match(cowUsdc[0], /Bought 58\.5k COW.*with 5k USDC/);
   assert.match(cowUsdc[0], /Filled <b>\$0\.0855/); // NOT rounded to $0.09!
   assert.doesNotMatch(cowUsdc[0], /COW.*COW/);     // No duplicate token name!
   assert.match(cowWeth[0], /Bought 173k COW.*with 10 WETH.*\(\$14k\)/);
   assert.match(cowWeth[0], /limit \$0\.08314.*71 bps better/);
+  // Integer trailing zeros must NOT be stripped ("200k" not "2k", "100" not "1")
+  assert.match(cow200k[0], /Bought 200k COW.*with 20k USDC/);
+  assert.match(cow100[0], /Bought 100 COW.*with 100 USDC/);
   const sellDots = chart.data.find(t => t.name === 'Sell fills');
   assert.match(sellDots.customdata[0][0], /Sold 25\.2k COW.*for 2\.1k frxUSD/);
 
