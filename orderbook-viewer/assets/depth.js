@@ -209,7 +209,7 @@
     // (CEX median gold + Uniswap mid blue); >1h uses the Binance klines snapshot (one line).
     if(priceRange==='5m'||priceRange==='1h'){
       const cex=(priceData&&priceData.cex)||[],onc=(priceData&&priceData.onchain)||[];
-      const cut=priceRange==='5m'?Date.now()-5*60000:0;
+      const cut=Date.now()-(priceRange==='5m'?5:60)*60000;   // clip BOTH lines to the window (onchain buffer runs ~2h)
       const fo=onc.filter(d=>d.t>=cut),fc=cex.filter(d=>d.t>=cut),lines=[];
       if(fo.length)lines.push({t:fo.map(d=>d.t),p:fo.map(d=>d.p),color:'#8bb5f0',name:'Uniswap mid',step:true});
       if(fc.length)lines.push({t:fc.map(d=>d.t),p:fc.map(d=>d.p),color:'#e8c46a',name:'CEX median',step:false});
