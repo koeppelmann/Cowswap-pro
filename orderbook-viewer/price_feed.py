@@ -26,6 +26,19 @@ UNI_MAX = 600
 HIST = {'d1': ('5m', 288), 'd7': ('1h', 168), 'd30': ('4h', 180)}
 HIST_EVERY = 300.0   # refetch the historic series every ~5min
 
+# CoW settlements (GPv2) for ETH/stable, over the live ~1h window, keyed off on-chain Trade events.
+SETTLEMENT = '0x9008D19f58AAbD9eD0D60971565AA8510560ab41'   # same address on every CoW chain
+# keccak256("Trade(address,address,address,uint256,uint256,uint256,bytes)")
+TRADE_TOPIC = '0xa07a543ab8a018198e99ca0184c93fe9050a79400a0a723441f84de1d972cc17'
+WETH_ADDR = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
+STABLES = {'0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48': ('USDC', 6),
+           '0xdac17f958d2ee523a2206206994597c13d831ec7': ('USDT', 6),
+           '0x6b175474e89094c44da98b954eedeac495271d0f': ('DAI', 18)}
+SETTLE_EVERY = 15.0      # scan for new settlements every ~15s
+SETTLE_LOOKBACK = 320    # blocks (~1h) scanned on first run
+SETTLE_CHUNK = 120       # eth_getLogs block window per request
+SETTLE_MAX_AGE = 3600_000  # keep ~1h of settlements (ms)
+
 
 def _get(url, timeout=4):
     with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
@@ -105,6 +118,59 @@ def _uni_mid(url):
     return round(1e12 / (sp * sp), 4) if sp else None   # USDC 6dec / WETH 18dec → 1e12
 
 
+def _settlement_logs(url, frm, to):
+    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_getLogs',
+                       'params': [{'address': SETTLEMENT, 'topics': [TRADE_TOPIC],
+                                   'fromBlock': hex(frm), 'toBlock': hex(to)}]}).encode()
+    req = urllib.request.Request(url, data=body, headers={**UA, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r).get('result') or []
+
+
+def _block_time_ms(url, blk):
+    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_getBlockByNumber',
+                       'params': [hex(blk), False]}).encode()
+    req = urllib.request.Request(url, data=body, headers={**UA, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        res = json.load(r).get('result') or {}
+    return int(res.get('timestamp', '0x0'), 16) * 1000
+
+
+def _decode_trade(lg):
+    """GPv2 Trade log → an ETH/stable settlement {blk,side,exec,vol,quote,dec,uid}, or None."""
+    d = lg['data'][2:]
+    w = lambda i: d[i * 64:(i + 1) * 64]
+    sell = '0x' + w(0)[-40:]
+    buy = '0x' + w(1)[-40:]
+    sell_amt, buy_amt = int(w(2), 16), int(w(3), 16)
+    off = int(w(5), 16) * 2                      # byte offset of the orderUid bytes (chars)
+    ulen = int(d[off:off + 64], 16)
+    uid = '0x' + d[off + 64:off + 64 + ulen * 2]
+    s, b = sell.lower(), buy.lower()
+    if s == WETH_ADDR and b in STABLES:
+        sym, dec = STABLES[b]; vol = buy_amt / 10 ** dec; px = vol / (sell_amt / 1e18); side = 'sell'
+    elif b == WETH_ADDR and s in STABLES:
+        sym, dec = STABLES[s]; vol = sell_amt / 10 ** dec; px = vol / (buy_amt / 1e18); side = 'buy'
+    else:
+        return None
+    if not (px > 0 and vol >= 1 and sell_amt > 0 and buy_amt > 0):
+        return None
+    return {'blk': int(lg['blockNumber'], 16), 'side': side, 'exec': round(px, 2),
+            'vol': round(vol), 'quote': sym, 'dec': dec, 'uid': uid}
+
+
+def _order_limit(uid, side, dec):
+    """Signed limit price (stable per ETH) for an order, from the orderbook API; None on failure."""
+    try:
+        o = _get('https://api.cow.fi/mainnet/api/v1/orders/' + uid, timeout=8)
+        sa, ba = int(o['sellAmount']), int(o['buyAmount'])
+        if side == 'sell':      # sold WETH → min stable/ETH willing to accept
+            return round((ba / 10 ** dec) / (sa / 1e18), 2)
+        return round((sa / 10 ** dec) / (ba / 1e18), 2)   # bought WETH → max stable/ETH
+    except Exception:
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--public', type=Path, required=True)
@@ -115,10 +181,15 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / 'eth.json'
     hist_out = out_dir / 'eth-hist.json'
+    settle_out = out_dir / 'eth-settlements.json'
     cex = deque(maxlen=CEX_MAX)
     uni = deque(maxlen=UNI_MAX)
     last_block = 0
     hist = {}
+    settles = []           # [{t,side,exec,limit,vol,quote,uid,dec}], newest kept ~1h
+    seen = set()           # order uids already captured
+    block_ts = {}          # block number → ms
+    scan_state = {'last': 0}
     # Reload prior history so a restart never starts the chart blank (caching: keep previous data).
     if out.exists():
         try:
@@ -133,8 +204,58 @@ def main():
             hist = {k: v for k, v in json.loads(hist_out.read_bytes()).items() if k in HIST}
         except Exception:
             pass
+    if settle_out.exists():
+        try:
+            for t in json.loads(settle_out.read_bytes()).get('trades', []):
+                if t.get('uid') and t['uid'] not in seen:
+                    seen.add(t['uid'])
+                    settles.append({**t, 'dec': 6})   # fresh scan re-derives from on-chain
+        except Exception:
+            pass
     last_write = 0.0
     last_hist = 0.0
+    last_settle = 0.0
+
+    def write_settlements(now, latest):
+        frm = scan_state['last'] + 1 if scan_state['last'] else max(1, latest - SETTLE_LOOKBACK)
+        blk, failed = min(frm, latest), False
+        while blk <= latest:
+            to = min(blk + SETTLE_CHUNK - 1, latest)
+            try:
+                logs = _settlement_logs(rpc, blk, to)
+            except Exception:
+                failed = True
+                break
+            for lg in logs:
+                t = _decode_trade(lg)
+                if not t or t['uid'] in seen:
+                    continue
+                seen.add(t['uid'])
+                if t['blk'] not in block_ts:
+                    try:
+                        block_ts[t['blk']] = _block_time_ms(rpc, t['blk'])
+                    except Exception:
+                        block_ts[t['blk']] = now
+                t['t'] = block_ts[t['blk']]
+                settles.append(t)
+            blk = to + 1
+        scan_state['last'] = (blk - 1) if failed else latest   # retry a failed range next cycle
+        for t in [x for x in settles if 'limit' not in x][:25]:
+            t['limit'] = _order_limit(t['uid'], t['side'], t.get('dec', 6))
+        cutoff = now - SETTLE_MAX_AGE
+        settles[:] = [t for t in settles if t.get('t', now) >= cutoff]
+        live = {t['blk'] for t in settles if 'blk' in t}
+        for k in [k for k in block_ts if k not in live]:
+            del block_ts[k]
+        body = json.dumps({'as_of': now, 'pair': 'ETH/USD', 'source': 'CoW GPv2 settlements',
+                           'trades': [{'t': t['t'], 'side': t['side'], 'exec': t['exec'],
+                                       'limit': t.get('limit'), 'vol': t['vol'],
+                                       'quote': t['quote'], 'uid': t['uid']}
+                                      for t in settles if 't' in t]},
+                          separators=(',', ':')).encode()
+        tmp = settle_out.with_suffix('.tmp')
+        tmp.write_bytes(body)
+        os.replace(tmp, settle_out)
 
     def write_hist(now):
         fresh = _history()
@@ -156,16 +277,26 @@ def main():
         if price is not None:
             cex.append({'t': now, 'p': round(price, 4), 'n': sources})
         # On-chain mid only on a new block (cheap; ~12s cadence).
+        block = None
         if rpc:
             try:
                 block = _block(rpc)
-                if block > last_block:
+            except Exception:
+                block = None
+            if block and block > last_block:
+                try:
                     mid = _uni_mid(rpc)
                     if mid:
                         uni.append({'t': now, 'p': mid, 'block': block})
-                    last_block = block
+                except Exception:
+                    pass
+                last_block = block
+        if rpc and block and time.time() - last_settle >= SETTLE_EVERY:
+            try:
+                write_settlements(now, block)
             except Exception:
                 pass
+            last_settle = time.time()
         if time.time() - last_hist >= HIST_EVERY:
             try:
                 write_hist(now)

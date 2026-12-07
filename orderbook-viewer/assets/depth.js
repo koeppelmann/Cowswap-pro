@@ -5,7 +5,7 @@
   // Multichain: all book/status/refresh fetches are prefixed with the selected network
   // (books live at <network>/…); explorer/swap links use that network's chain context.
   let NET=null,networkEpoch=0,networkController=null,transitioning=false,networkManifest=[],networkSummaries={};
-  let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,pricePollTimer=null,livePriceHalf=null,liveZoomRAF=0;
+  let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,settleData=null,pricePollTimer=null,livePriceHalf=null,liveZoomRAF=0;
   const FALLBACK_NET={key:'mainnet',label:'Ethereum',slug:'mainnet',chain_id:1,cow_explorer:'',token_explorer:'https://etherscan.io'};
   const api=(p,net=NET)=>(net?net.key+'/':'')+p;
   // Solana mints/accounts are case-sensitive base58 but the pipeline lowercases them; the
@@ -16,7 +16,7 @@
   const orderExplorer=uid=>'https://explorer.cow.fi/'+(NET&&NET.cow_explorer?NET.cow_explorer+'/':'')+'orders/'+uid;
   const axisLabel = (value, base) => {if(value===0)return base?'0':'$0';const label=value>=1000?compact(value):String(Number(value.toPrecision(6)));return (base?'':'$')+label;};
   function volumeTicks(rawMax,compressed,unit,base){rawMax=Math.max(rawMax,unit);const values=[0];if(compressed){const start=Math.ceil(Math.log10(unit));for(let p=start;p<=Math.ceil(Math.log10(rawMax));p++){const v=10**p;if(v<=rawMax*1.08)values.push(v);}}else{const scale=10**Math.floor(Math.log10(rawMax/5));const ratio=rawMax/5/scale;const step=(ratio<=1?1:ratio<=2?2:ratio<=5?5:10)*scale;for(let v=step;v<=rawMax*1.08;v+=step)values.push(v);}return {tickvals:values.map(v=>compressed?Math.log10(1+v/unit):v),ticktext:values.map(v=>axisLabel(v,base))};}
-  function visibleDepthMax(traces,range,unit,priceKey){priceKey=priceKey||'x';let max=unit;const lo=range?Math.min(...range):-Infinity,hi=range?Math.max(...range):Infinity;for(const t of traces){if(!t.customdata)continue;const c=t[priceKey];for(let i=0;i<c.length;i++){const x=Number(c[i]);if(x>=lo&&x<=hi)max=Math.max(max,Number(t.customdata[i][7]));if(i>0){const prev=Number(c[i-1]);if(Math.min(x,prev)<=hi&&Math.max(x,prev)>=lo)max=Math.max(max,Number(t.customdata[i][7]),Number(t.customdata[i-1][7]));}}}return max;}
+  function visibleDepthMax(traces,range,unit,priceKey){priceKey=priceKey||'x';let max=unit;const lo=range?Math.min(...range):-Infinity,hi=range?Math.max(...range):Infinity;for(const t of traces){if(!t.customdata||t.meta&&t.meta.settle)continue;const c=t[priceKey];for(let i=0;i<c.length;i++){const x=Number(c[i]);if(x>=lo&&x<=hi)max=Math.max(max,Number(t.customdata[i][7]));if(i>0){const prev=Number(c[i-1]);if(Math.min(x,prev)<=hi&&Math.max(x,prev)>=lo)max=Math.max(max,Number(t.customdata[i][7]),Number(t.customdata[i-1][7]));}}}return max;}
   const short = s => s ? s.slice(0,6)+'…'+s.slice(-4) : '—';
   const compact = value => Number(value).toLocaleString('en-US',{notation:'compact',maximumFractionDigits:2});
   const money = value => {const n=Number(value),a=Math.abs(n);if(a>0&&a<0.000001)return '$'+n.toPrecision(4);const digits=a>0&&a<10?Math.min(12,Math.max(5,Math.ceil(-Math.log10(a))+3)):2;return '$'+n.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:digits});};
@@ -257,9 +257,36 @@
     const price=lines.map(l=>horizontal
       ?{type:'scatter',mode:'lines',x:l.t,y:l.p,xaxis:'x',yaxis:'y',line:{color:l.color,width:1.6,shape:l.step?'hv':'linear'},name:l.name,hovertemplate:l.name+' $%{y:,.2f}<extra></extra>'}
       :{type:'scatter',mode:'lines',x:l.p,y:l.t,xaxis:'x',yaxis:'y',line:{color:l.color,width:1.6,shape:l.step?'vh':'linear'},name:l.name,hovertemplate:l.name+' $%{x:,.2f}<extra></extra>'});
+    // CoW settlements over the visible window (Design B: a tick at the execution price, a volume-sized
+    // dot at the limit price, a whisker between them). Click a dot → the order on CoW Explorer.
+    const settleTr=[];
+    if(settleData&&Array.isArray(settleData.trades)&&tmax!=null){
+      const lo=Math.min(tmin,tmax),hi=Math.max(tmin,tmax);
+      const win=settleData.trades.filter(s=>s.t>=lo&&s.t<=hi&&Number.isFinite(s.exec));
+      const ssize=v=>Math.max(8,Math.min(40,Math.sqrt(Math.max(v,1))/6));
+      const vfmt=v=>v>=1000?'$'+(v/1000).toFixed(v>=10000?0:1)+'k':'$'+Math.round(v);
+      const tfmt=t=>new Date(t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+      for(const [sd,c,fc] of [['buy','#77c9a6','rgba(119,201,166,0.5)'],['sell','#dc9a94','rgba(220,154,148,0.45)']]){
+        const fs=win.filter(s=>s.side===sd);if(!fs.length)continue;
+        const at=(price,t)=>horizontal?{x:t,y:price}:{x:price,y:t};   // price axis vs time axis
+        const wx=[],wy=[];
+        for(const s of fs){if(s.limit==null)continue;const a=at(s.exec,s.t),b=at(s.limit,s.t);wx.push(a.x,b.x,null);wy.push(a.y,b.y,null);}
+        if(wx.length)settleTr.push({x:wx,y:wy,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.3},opacity:0.65,hoverinfo:'skip',showlegend:false});
+        settleTr.push({x:fs.map(s=>at(s.exec,s.t).x),y:fs.map(s=>at(s.exec,s.t).y),xaxis:'x',yaxis:'y',mode:'markers',
+          marker:{symbol:horizontal?'line-ew-open':'line-ns-open',size:12,color:c,line:{color:c,width:1.7}},hoverinfo:'skip',showlegend:false});
+        settleTr.push({x:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).x),y:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).y),
+          xaxis:'x',yaxis:'y',mode:'markers',name:sd==='buy'?'Buy fills':'Sell fills',legendgroup:'settle·'+sd,meta:{settle:true},
+          marker:{size:fs.map(s=>ssize(s.vol)),color:fc,line:{color:c,width:1.4}},
+          customdata:fs.map(s=>{const imp=s.limit==null?null:(sd==='buy'?(s.limit-s.exec)/s.exec*1e4:(s.exec-s.limit)/s.exec*1e4);
+            return [sd==='buy'?'Buy ETH':'Sell ETH',vfmt(s.vol),'$'+s.exec.toFixed(2),s.limit==null?'—':'$'+s.limit.toFixed(2),
+              imp==null?'':(imp>=0?'+':'')+imp.toFixed(0)+' bps vs limit',tfmt(s.t),s.uid];}),
+          hovertemplate:'<b>%{customdata[0]} · %{customdata[1]}</b><br>exec %{customdata[2]} · limit %{customdata[3]}'+
+            '<br><span style="color:#9a9aa6">%{customdata[4]} · %{customdata[5]} · click ↗ Explorer</span><extra></extra>'});
+      }
+    }
     // Preserve each trace's show/hide across the live re-render so a legend click sticks (clicking a
     // legend entry sets visible:'legendonly'; without this the next poll would reset it to visible).
-    const allTraces=[...depth,...price],prevVis={},cur=$('chart').data;
+    const allTraces=[...depth,...price,...settleTr],prevVis={},cur=$('chart').data;
     if(cur)for(const t of cur)if(t.name)prevVis[t.name]=t.visible;
     for(const t of allTraces)if(t.name in prevVis&&prevVis[t.name]!==undefined)t.visible=prevVis[t.name];
     const mobile=window.innerWidth<600,grid='#202027';
@@ -281,6 +308,7 @@
   }
   async function pollPrice(){
     try{const r=await fetch('price/eth.json',{cache:'no-store'});if(r.ok)priceData=await r.json();}catch{}
+    try{const r=await fetch('price/eth-settlements.json',{cache:'no-store'});if(r.ok)settleData=await r.json();}catch{}
     if(['24h','7d','30d'].includes(priceRange)&&(!histData||Date.now()-histAt>60000)){
       try{const r=await fetch('price/eth-hist.json',{cache:'no-store'});if(r.ok){histData=await r.json();histAt=Date.now();}}catch{}
     }
@@ -383,7 +411,7 @@
   function bindChartHandlers(chart){
     if(!chart.on||chartEventsBound)return;
     bindCompactHover(chart);
-    chart.on('plotly_click',event=>{const point=event.points?.[0];if(point?.data?.meta?.twap){showTwap(point.data.meta.scheduleId);return;}const uid=point?.customdata?.[1];if(uid)showOrder(uid);});
+    chart.on('plotly_click',event=>{const point=event.points?.[0];if(point?.data?.meta?.settle){const u=point.customdata&&point.customdata[6];if(u)window.open(orderExplorer(u),'_blank','noopener');return;}if(point?.data?.meta?.twap){showTwap(point.data.meta.scheduleId);return;}const uid=point?.customdata?.[1];if(uid)showOrder(uid);});
     chart.on('plotly_relayout',event=>{
       if(yClamp)return;
       if(viewMode!=='depth'){handleLiveZoom(chart,event);return;}
@@ -410,10 +438,10 @@
     let pending,down;
     const hide=()=>{$('ammHover').hidden=true;cancelAnimationFrame(pending);chart._depthHover=null;chart._twapHover=null;Plotly.Fx.unhover(chart);markBookOrder(null);};
     chart.addEventListener('pointerdown',e=>{down={x:e.clientX,y:e.clientY};});
-    chart.addEventListener('click',e=>{if(viewMode==='htime')return;if(down&&Math.hypot(e.clientX-down.x,e.clientY-down.y)<4){const row=twapHit(chart,e);if(row)showTwap(row.id);else if(chart._depthHover)showOrder(chart._depthHover);}down=null;});
+    chart.addEventListener('click',e=>{if(viewMode!=='depth')return;if(down&&Math.hypot(e.clientX-down.x,e.clientY-down.y)<4){const row=twapHit(chart,e);if(row)showTwap(row.id);else if(chart._depthHover)showOrder(chart._depthHover);}down=null;});
     chart.addEventListener('pointerleave',hide);
     chart.addEventListener('pointermove',event=>{
-      if(viewMode==='htime')return;
+      if(viewMode!=='depth')return;   // live views use native Plotly hover (depth + settlement tooltips)
       const layout=chart._fullLayout;if(!layout)return;
       const rect=chart.getBoundingClientRect(),axis=layout.xaxis,vertical=layout.yaxis;
       const x=event.clientX-rect.left-axis._offset,y=event.clientY-rect.top-vertical._offset;
