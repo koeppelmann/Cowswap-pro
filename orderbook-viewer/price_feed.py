@@ -30,6 +30,14 @@ HIST_EVERY = 300.0   # refetch the historic series every ~5min
 SETTLEMENT = '0x9008D19f58AAbD9eD0D60971565AA8510560ab41'   # same address on every CoW chain
 # keccak256("Trade(address,address,address,uint256,uint256,uint256,bytes)")
 TRADE_TOPIC = '0xa07a543ab8a018198e99ca0184c93fe9050a79400a0a723441f84de1d972cc17'
+# keccak256("Settlement(address)") — carries the solver that settled the batch (indexed).
+SETTLE_TOPIC = '0x40338ce1a7c49204f0099533b1e9a7ee0a3d261f84974ab7af36105b8c4e9db4'
+# CoW CMS: authoritative solver name ↔ address map (the explorer's source). Keyed per chain/env.
+CMS_SOLVERS_URL = ('https://cms.cow.fi/api/solvers?fields[0]=displayName'
+                   '&populate[solver_networks][fields][0]=address'
+                   '&populate[solver_networks][populate][network][fields][0]=chainId'
+                   '&pagination[pageSize]=200')
+SOLVERS_EVERY = 1800.0   # refresh the solver name map every ~30min
 WETH_ADDR = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
 STABLES = {'0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48': ('USDC', 6),
            '0xdac17f958d2ee523a2206206994597c13d831ec7': ('USDT', 6),
@@ -118,13 +126,29 @@ def _uni_mid(url):
     return round(1e12 / (sp * sp), 4) if sp else None   # USDC 6dec / WETH 18dec → 1e12
 
 
-def _settlement_logs(url, frm, to):
+def _settlement_logs(url, frm, to, topics=None):
     body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_getLogs',
-                       'params': [{'address': SETTLEMENT, 'topics': [TRADE_TOPIC],
+                       'params': [{'address': SETTLEMENT, 'topics': topics or [TRADE_TOPIC],
                                    'fromBlock': hex(frm), 'toBlock': hex(to)}]}).encode()
     req = urllib.request.Request(url, data=body, headers={**UA, 'Content-Type': 'application/json'})
     with urllib.request.urlopen(req, timeout=15) as r:
         return json.load(r).get('result') or []
+
+
+def _cms_solvers():
+    """CoW CMS → {solver address (lowercase) → display name} for mainnet (all environments)."""
+    out = {}
+    for it in (_get(CMS_SOLVERS_URL, timeout=12).get('data') or []):
+        a = it.get('attributes', it)
+        name = a.get('displayName')
+        nets = a.get('solver_networks') or {}
+        for n in (nets.get('data') if isinstance(nets, dict) else nets) or []:
+            na = n.get('attributes', n)
+            net = na.get('network') or {}
+            net = (net.get('data') or {}).get('attributes', net) if isinstance(net, dict) else {}
+            if name and na.get('address') and net.get('chainId') == 1:
+                out[na['address'].lower()] = name
+    return out
 
 
 def _block_time_ms(url, blk):
@@ -188,8 +212,10 @@ def main():
     hist = {}
     settles = []           # [{t,side,exec,limit,vol,quote,uid,dec}], newest kept ~1h
     seen = set()           # order uids already captured
+    by_uid = {}            # uid → trade dict (so a re-scan can backfill the solver on reloaded trades)
     block_ts = {}          # block number → ms
     scan_state = {'last': 0}
+    solver_names = {}      # solver address (lowercase) → display name (from the CoW CMS)
     # Reload prior history so a restart never starts the chart blank (caching: keep previous data).
     if out.exists():
         try:
@@ -209,12 +235,13 @@ def main():
             for t in json.loads(settle_out.read_bytes()).get('trades', []):
                 if t.get('uid') and t['uid'] not in seen:
                     seen.add(t['uid'])
-                    settles.append({**t, 'dec': 6})   # fresh scan re-derives from on-chain
+                    d = {**t, 'dec': 6}; settles.append(d); by_uid[t['uid']] = d   # re-scan backfills solver
         except Exception:
             pass
     last_write = 0.0
     last_hist = 0.0
     last_settle = 0.0
+    last_solvers = 0.0
 
     def write_settlements(now, latest):
         frm = scan_state['last'] + 1 if scan_state['last'] else max(1, latest - SETTLE_LOOKBACK)
@@ -222,13 +249,22 @@ def main():
         while blk <= latest:
             to = min(blk + SETTLE_CHUNK - 1, latest)
             try:
-                logs = _settlement_logs(rpc, blk, to)
+                logs = _settlement_logs(rpc, blk, to, [[TRADE_TOPIC, SETTLE_TOPIC]])
             except Exception:
                 failed = True
                 break
+            solver_of = {lg['transactionHash']: '0x' + lg['topics'][1][-40:]
+                         for lg in logs if lg.get('topics') and lg['topics'][0] == SETTLE_TOPIC}
             for lg in logs:
+                if not lg.get('topics') or lg['topics'][0] != TRADE_TOPIC:
+                    continue
                 t = _decode_trade(lg)
-                if not t or t['uid'] in seen:
+                if not t:
+                    continue
+                if t['uid'] in seen:                                  # reloaded/known → backfill solver only
+                    ex = by_uid.get(t['uid'])
+                    if ex and not ex.get('solverAddr'):
+                        ex['solverAddr'] = solver_of.get(lg['transactionHash'])
                     continue
                 seen.add(t['uid'])
                 if t['blk'] not in block_ts:
@@ -237,20 +273,26 @@ def main():
                     except Exception:
                         block_ts[t['blk']] = now
                 t['t'] = block_ts[t['blk']]
-                settles.append(t)
+                t['solverAddr'] = solver_of.get(lg['transactionHash'])
+                settles.append(t); by_uid[t['uid']] = t
             blk = to + 1
         scan_state['last'] = (blk - 1) if failed else latest   # retry a failed range next cycle
         for t in [x for x in settles if 'limit' not in x][:25]:
             t['limit'] = _order_limit(t['uid'], t['side'], t.get('dec', 6))
         cutoff = now - SETTLE_MAX_AGE
         settles[:] = [t for t in settles if t.get('t', now) >= cutoff]
+        liveuids = {t['uid'] for t in settles}
+        seen.intersection_update(liveuids)
+        for u in [u for u in by_uid if u not in liveuids]:
+            del by_uid[u]
         live = {t['blk'] for t in settles if 'blk' in t}
         for k in [k for k in block_ts if k not in live]:
             del block_ts[k]
+        sname = lambda t: solver_names.get((t.get('solverAddr') or '').lower()) if t.get('solverAddr') else None
         body = json.dumps({'as_of': now, 'pair': 'ETH/USD', 'source': 'CoW GPv2 settlements',
                            'trades': [{'t': t['t'], 'side': t['side'], 'exec': t['exec'],
-                                       'limit': t.get('limit'), 'vol': t['vol'],
-                                       'quote': t['quote'], 'uid': t['uid']}
+                                       'limit': t.get('limit'), 'vol': t['vol'], 'quote': t['quote'],
+                                       'uid': t['uid'], 'solver': sname(t), 'solverAddr': t.get('solverAddr')}
                                       for t in settles if 't' in t]},
                           separators=(',', ':')).encode()
         tmp = settle_out.with_suffix('.tmp')
@@ -273,6 +315,14 @@ def main():
     print(f'price feed → {out}  interval={args.interval}s', flush=True)
     while True:
         now = int(time.time() * 1000)
+        if time.time() - last_solvers >= SOLVERS_EVERY:
+            try:
+                fresh = _cms_solvers()
+                if fresh:
+                    solver_names.clear(); solver_names.update(fresh)
+            except Exception:
+                pass
+            last_solvers = time.time()
         price, sources = _cex_median()
         if price is not None:
             cex.append({'t': now, 'p': round(price, 4), 'n': sources})

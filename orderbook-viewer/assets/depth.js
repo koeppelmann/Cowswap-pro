@@ -5,7 +5,7 @@
   // Multichain: all book/status/refresh fetches are prefixed with the selected network
   // (books live at <network>/…); explorer/swap links use that network's chain context.
   let NET=null,networkEpoch=0,networkController=null,transitioning=false,networkManifest=[],networkSummaries={};
-  let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,settleData=null,pricePollTimer=null,livePriceHalf=null,liveZoomRAF=0,hoverActive=false,settleHoverTO=null,fillTop=5;
+  let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,settleData=null,pricePollTimer=null,livePriceHalf=null,liveZoomRAF=0,hoverActive=false,settleHoverTO=null,fillTop=5,fillColor='side';
   const FALLBACK_NET={key:'mainnet',label:'Ethereum',slug:'mainnet',chain_id:1,cow_explorer:'',token_explorer:'https://etherscan.io'};
   const api=(p,net=NET)=>(net?net.key+'/':'')+p;
   // Solana mints/accounts are case-sensitive base58 but the pipeline lowercases them; the
@@ -81,7 +81,7 @@
   }
   function updateURL(){const url=new URL(location.href);url.search='';if(NET)url.searchParams.set('chain',NET.key);url.searchParams.set('token',pair().id);if($('market').value!=='all')url.searchParams.set('quote',data.metadata[$('market').value].symbol);history.replaceState(null,'',url);}
   function selectPair(){renderTokenPicker();userViewport=null;livePriceHalf=null;const p=pair();renderConversions();$('window').value='quotes';$('depth').querySelector('[value=base]').textContent=p.base_symbol;$('reference').textContent=p.reference_available===false?'—':money(p.reference_usdc_equivalent);$('reference').title=p.reference_available===false?'Reference unavailable in latest auction':p.reference_usdc_equivalent+' USDC-equivalent per '+p.base_symbol;resetSelection();markets();if(p.default_quote&&[...$('market').options].some(o=>o.value===p.default_quote))$('market').value=p.default_quote;updateViewToggle();render();updateURL();}
-  function updateViewToggle(){const el=$('viewModeFilter');if(!el)return;const canLive=livePair();el.hidden=!canLive;const liveCtl=!canLive||viewMode==='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=liveCtl;if($('fillFilter'))$('fillFilter').hidden=liveCtl;if(!canLive&&viewMode!=='depth'){viewMode='depth';$('viewMode').value='depth';stopPricePoll();}else if(canLive&&viewMode!=='depth'){startPricePoll();}}
+  function updateViewToggle(){const el=$('viewModeFilter');if(!el)return;const canLive=livePair();el.hidden=!canLive;const liveCtl=!canLive||viewMode==='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=liveCtl;if($('fillFilter'))$('fillFilter').hidden=liveCtl;if($('fillColorFilter'))$('fillColorFilter').hidden=liveCtl;if(!canLive&&viewMode!=='depth'){viewMode='depth';$('viewMode').value='depth';stopPricePoll();}else if(canLive&&viewMode!=='depth'){startPricePoll();}}
   function renderConversions(){const entries=pair().conversions||[];$('conversionPanel').hidden=!entries.length;$('conversions').replaceChildren();for(const c of entries){const tr=cells($('conversions'),[c.symbol,fmt(c.eth_per_token,10),c.source?'Reference ⓘ':'—']);tr.title=c.source||'';tr.children[2].title=c.source||'';}}
   function resetSelection(){selectedTwap=null;$('takeOrder').hidden=false;$('detailTitle').textContent='Selected order';CowProTakeUI.clearOrder();bookView=null;selectedUid=null;$('orderDetail').hidden=true;$('orderSearch').value='';}
   function markets() {
@@ -269,24 +269,30 @@
       const bps=(a,b)=>b?((a-b)/b*1e4>=0?'+':'')+((a-b)/b*1e4).toFixed(0)+' bps':'—';
       const nearP=(arr,t)=>{if(!arr||!arr.length)return null;let best=arr[0],bd=Math.abs(arr[0].t-t);for(const d of arr){const dd=Math.abs(d.t-t);if(dd<bd){bd=dd;best=d;}}return best.p;};
       const cexA=(priceData&&priceData.cex)||[],oncA=(priceData&&priceData.onchain)||[];
-      for(const [sd,c,fc] of [['buy','#77c9a6','rgba(119,201,166,0.5)'],['sell','#dc9a94','rgba(220,154,148,0.45)']]){
-        const fs=win.filter(s=>s.side===sd).sort((a,b)=>b.vol-a.vol).slice(0,fillTop);   // largest N per side
+      const bucket=s=>{const n=(s.solver||'').toLowerCase();return /rizz/.test(n)?'Rizzolver':/fusion/.test(n)?'Dfusion':'Other';};
+      const bySolver=fillColor==='solver';
+      const groups=bySolver
+        ? [['Rizzolver','#e8872e','rgba(232,135,46,0.45)'],['Dfusion','#e05fd0','rgba(224,95,208,0.42)'],['Other','#9aa0ab','rgba(154,160,171,0.38)']]
+        : [['buy','#77c9a6','rgba(119,201,166,0.5)'],['sell','#dc9a94','rgba(220,154,148,0.45)']];
+      const keyOf=s=>bySolver?bucket(s):s.side;
+      for(const [key,c,fc] of groups){
+        const fs=win.filter(s=>keyOf(s)===key).sort((a,b)=>b.vol-a.vol).slice(0,fillTop);   // largest N per group
         if(!fs.length)continue;
-        const grp='settle·'+sd,at=(price,t)=>horizontal?{x:t,y:price}:{x:price,y:t};   // price axis vs time axis
+        const grp='settle·'+key,label=bySolver?key:(key==='buy'?'Buy fills':'Sell fills'),at=(price,t)=>horizontal?{x:t,y:price}:{x:price,y:t};
         const wx=[],wy=[];
         for(const s of fs){if(s.limit==null)continue;const a=at(s.exec,s.t),b=at(s.limit,s.t);wx.push(a.x,b.x,null);wy.push(a.y,b.y,null);}
         if(wx.length)settleTr.push({x:wx,y:wy,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.3},opacity:0.65,hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true,wh:true}});
         settleTr.push({x:fs.map(s=>at(s.exec,s.t).x),y:fs.map(s=>at(s.exec,s.t).y),xaxis:'x',yaxis:'y',mode:'markers',
           marker:{symbol:horizontal?'line-ew-open':'line-ns-open',size:12,color:c,line:{color:c,width:1.7}},hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true}});
         settleTr.push({x:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).x),y:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).y),
-          xaxis:'x',yaxis:'y',mode:'markers',name:sd==='buy'?'Buy fills':'Sell fills',legendgroup:grp,meta:{settle:true},
+          xaxis:'x',yaxis:'y',mode:'markers',name:label,legendgroup:grp,meta:{settle:true},
           marker:{size:fs.map(s=>ssize(s.vol)),color:fc,line:{color:c,width:1.4}},
-          customdata:fs.map(s=>{const imp=s.limit==null?null:(sd==='buy'?(s.limit-s.exec)/s.exec*1e4:(s.exec-s.limit)/s.exec*1e4);
-            return [sd==='buy'?'Buy ETH':'Sell ETH',vfmt(s.vol),'$'+s.exec.toFixed(2),s.limit==null?'—':'$'+s.limit.toFixed(2),
+          customdata:fs.map(s=>{const imp=s.limit==null?null:(s.side==='buy'?(s.limit-s.exec)/s.exec*1e4:(s.exec-s.limit)/s.exec*1e4);
+            return [s.side==='buy'?'Buy ETH':'Sell ETH',vfmt(s.vol),'$'+s.exec.toFixed(2),s.limit==null?'—':'$'+s.limit.toFixed(2),
               imp==null?'':(imp>=0?'+':'')+imp.toFixed(0)+' bps',tfmt(s.t),s.uid,
-              bps(s.exec,nearP(oncA,s.t)),bps(s.exec,nearP(cexA,s.t)),sd==='buy'?(s.quote+' → ETH'):('ETH → '+s.quote)];}),
+              bps(s.exec,nearP(oncA,s.t)),bps(s.exec,nearP(cexA,s.t)),s.side==='buy'?(s.quote+' → ETH'):('ETH → '+s.quote),s.solver||'unknown'];}),
           hovertemplate:'<b>%{customdata[0]}</b> · %{customdata[9]} · %{customdata[1]}<br>exec %{customdata[2]} · limit %{customdata[3]} (%{customdata[4]} vs limit)'+
-            '<br>vs Uniswap mid %{customdata[7]} · vs CEX %{customdata[8]}<br><span style="color:#9a9aa6">%{customdata[5]} · click ↗ Explorer</span><extra></extra>'});
+            '<br>vs Uniswap mid %{customdata[7]} · vs CEX %{customdata[8]}<br>solver %{customdata[10]}<br><span style="color:#9a9aa6">%{customdata[5]} · click ↗ Explorer</span><extra></extra>'});
       }
     }
     // Preserve show/hide across the live re-render so a legend click sticks. Keep it per legend-group
@@ -632,7 +638,8 @@
     document.querySelector('main').addEventListener('click',event=>{if(transitioning&&event.target!==sel){event.preventDefault();event.stopImmediatePropagation();}},true);
     $('pair').title='Funded order count and buy/sell volume (USDC-equivalent) for each asset’s default quote view. Buy/Sell include remaining scheduled TWAP flow on their side; the TWAPs column is the separate schedule count.';
     $('pair').addEventListener('change',selectPair);bindTokenPicker();
-    if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;livePriceHalf=null;const liveCtl=viewMode==='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=liveCtl;if($('fillFilter'))$('fillFilter').hidden=liveCtl;if(viewMode==='depth')stopPricePoll();else startPricePoll();render();});
+    if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;livePriceHalf=null;const liveCtl=viewMode==='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=liveCtl;if($('fillFilter'))$('fillFilter').hidden=liveCtl;if($('fillColorFilter'))$('fillColorFilter').hidden=liveCtl;if(viewMode==='depth')stopPricePoll();else startPricePoll();render();});
+    if($('fillColor'))$('fillColor').addEventListener('change',()=>{fillColor=$('fillColor').value;if(viewMode!=='depth'&&livePair())renderLive();});
     if($('fillTop')){let fillRAF;$('fillTop').addEventListener('input',()=>{fillTop=+$('fillTop').value;if($('fillTopVal'))$('fillTopVal').textContent=fillTop;cancelAnimationFrame(fillRAF);fillRAF=requestAnimationFrame(()=>{if(viewMode!=='depth'&&livePair())renderLive();});});}
     if($('priceRange'))$('priceRange').addEventListener('change',()=>{priceRange=$('priceRange').value;livePriceHalf=null;if(viewMode!=='depth')pollPrice();});
     if($('fullscreen'))$('fullscreen').addEventListener('click',toggleFullscreen);
