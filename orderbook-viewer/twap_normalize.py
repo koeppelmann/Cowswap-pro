@@ -43,12 +43,19 @@ def attach_schedules(pairs,collection,metadata,prices,stable_tokens,family_rates
     """Add TWAP-only assets when the other leg has a reference valuation."""
     records=collection.get('schedules',[])
     usable=[r for r in records if r.get('state_complete') and r.get('registered') and int(r.get('remaining_parts',0))>0]
-    covered={p['base_token'] for p in pairs}|set(family_rates)
+    has_eth_pair=any(p['id']=='eth' for p in pairs)
+    covered={p['base_token'] for p in pairs}|(set(family_rates) if has_eth_pair else set())
     ids={p['id'] for p in pairs}
     for row in usable:
         sell,buy=row['sell_token'].lower(),row['buy_token'].lower()
         for asset,quote in [(sell,buy),(buy,sell)]:
             if asset in covered or asset in stable_tokens or asset not in metadata or quote_rate(quote,metadata,prices,usdc,weth) is None:continue
+            if family_rates and asset in family_rates:
+                if 'eth' in ids:continue
+                ref=quote_rate(weth,metadata,prices,usdc,weth)
+                conv=[dict(token=t,symbol=metadata.get(t,{}).get('symbol','ETH' if t==ETH else 'WETH'),eth_per_token=text(r),source='1:1 ETH denomination') for t,r in family_rates.items()]
+                p={'id':'eth','label':'ETH','base_symbol':'ETH','base_decimals':18,'base_token':weth,'reference_available':ref is not None,'reference_usdc_equivalent':text(ref) if ref is not None else '1','order_count':0,'modes':{'enriched':empty_mode(weth,True)},'quote_modes':{},'conversions':conv,'twap_only':True,'default_quote':quote,'amm_marker':{'status':'unavailable','reason':'TWAP-only asset; no AMM survey configured'}}
+                pairs.append(p);covered.update(family_rates);ids.add('eth');continue
             symbol=metadata[asset]['symbol'];slug=re.sub('[^a-z0-9]+','',symbol.lower()) or 'token'
             if slug=='eth' and not family_rates:slug+='-'+asset[2:8]
             if slug in ids:slug+='-'+asset[2:8]

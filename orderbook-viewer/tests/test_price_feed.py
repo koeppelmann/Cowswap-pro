@@ -344,6 +344,73 @@ class PriceFeedTests(unittest.TestCase):
             kl = price_feed._klines('5m', 2, symbol='COWUSDT')
         self.assertEqual(kl, [[now_k - 120_000, 0.0858], [now_k, 0.086]])
 
+    def test_l2_settlements_base_eth_weth_and_gnosis_gno_and_solvers_by_chain(self):
+        base_cfg = price_feed.L2_CHAINS['base']
+        base_usdc = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
+        base_weth = '0x4200000000000000000000000000000000000006'
+        base_cbbtc = '0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf'
+        w = lambda n: f'{n:064x}'
+        wa = lambda a: a[2:].rjust(64, '0')
+
+        def mk_log(sell_tok, buy_tok, sell_amt, buy_amt, blk, uid_byte, ts_sec):
+            uid = bytes([uid_byte]) * 56
+            data = '0x' + wa(sell_tok) + wa(buy_tok) + w(sell_amt) + w(buy_amt) + w(0) + w(6 * 32) + w(len(uid)) + uid.hex()
+            return {
+                'topics': [price_feed.TRADE_TOPIC], 'data': data,
+                'blockNumber': hex(blk), 'blockTimestamp': hex(ts_sec),
+                'transactionHash': '0x' + f'{blk:064x}',
+            }
+
+        latest = 50_000_000
+        now_ms = 1_800_000_000_000
+        ts_sec = (now_ms - 60_000) // 1000
+        lgs = [
+            mk_log(base_usdc, price_feed.NATIVE_ETH, 1500 * 10**6, 10**18, latest - 10, 0x71, ts_sec),
+            mk_log(base_weth, base_usdc, 2 * 10**18, 3020 * 10**6, latest - 9, 0x72, ts_sec),
+            mk_log(base_weth, base_cbbtc, 10 * 10**18, 3 * 10**7, latest - 8, 0x73, ts_sec),  # 0.3 cbBTC for 10 WETH @ $1500 -> $50k
+        ]
+        api_slugs = []
+
+        def fake_limit(uid, side, dec, base_dec=18, quote_usd=1.0, api_slug='mainnet'):
+            api_slugs.append(api_slug)
+            return 1505.0
+
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(price_feed, '_settlement_logs', side_effect=lambda _r, f, t, _tp=None: [l for l in lgs if f <= int(l['blockNumber'], 16) <= t]), \
+             patch.object(price_feed, '_order_limit', side_effect=fake_limit):
+            out_path = Path(td) / 'base' / 'eth-settlements.json'
+            price_feed.step_settlements(
+                'http://rpc.invalid', now_ms, latest, [], set(), {}, {}, {'last': 0, 'earliest': 0}, {},
+                out_path, eth_usd_fn=lambda _t: 1500.0, chain_cfg=base_cfg,
+            )
+            base_eth = json.loads((Path(td) / 'base' / 'eth-settlements.json').read_bytes())
+            base_btc = json.loads((Path(td) / 'base' / 'cbbtc-settlements.json').read_bytes())
+            self.assertEqual(len(base_eth['trades']), 2)  # native ETH + WETH aggregated!
+            self.assertEqual({t['side'] for t in base_eth['trades']}, {'buy', 'sell'})
+            self.assertEqual(len(base_btc['trades']), 1)
+            self.assertEqual((base_btc['trades'][0]['exec'], base_btc['trades'][0]['vol'], base_btc['trades'][0]['quote']), (50000.0, 15000, 'WETH'))
+            self.assertEqual(set(api_slugs), {'base'})
+
+        # Gnosis GNO <-> native xDAI decoding + multi-chain CMS solver map
+        gno_cfg = price_feed.L2_CHAINS['gnosis']
+        gno_dec = price_feed._decode_trade(
+            mk_log('0x9c58bacc331c9aa871afd802db6379a98e80cedb', price_feed.NATIVE_ETH, 10 * 10**18, 800 * 10**18, 49_000_000, 0x74, ts_sec),
+            gno_cfg['token_by_addr'], gno_cfg['stables'], gno_cfg['eth_quotes'],
+        )
+        self.assertEqual((gno_dec['token'], gno_dec['side'], gno_dec['exec'], gno_dec['vol'], gno_dec['quote']),
+                         ('gno', 'sell', 80.0, 800, 'xDAI'))
+        cms_payload = {'data': [{
+            'displayName': 'Rizzolver',
+            'solver_networks': [
+                {'address': '0x0000000000000000000000000000000000000001', 'network': {'chainId': 1}},
+                {'address': '0x0000000000000000000000000000000000000002', 'network': {'chainId': 8453}},
+            ],
+        }]}
+        with patch.object(price_feed, '_get', return_value=cms_payload):
+            by_chain = price_feed._cms_solvers_by_chain()
+        self.assertEqual(by_chain[1]['0x0000000000000000000000000000000000000001'], 'Rizzolver')
+        self.assertEqual(by_chain[8453]['0x0000000000000000000000000000000000000002'], 'Rizzolver')
+
 
 if __name__ == '__main__':
     unittest.main()

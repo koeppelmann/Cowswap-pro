@@ -5,8 +5,13 @@
   // Multichain: all book/status/refresh fetches are prefixed with the selected network
   // (books live at <network>/…); explorer/swap links use that network's chain context.
   let NET=null,networkEpoch=0,networkController=null,transitioning=false,networkManifest=[],networkSummaries={};
-  const DEFAULT_LIVE_TOKENS=['eth','wbtc','cbbtc','link','aave','cow','uni','ldo','paxg'];
-  let liveTokens=new Set(DEFAULT_LIVE_TOKENS),priceEpoch=0,priceTokenId=null,chartDragging=false,wheelActiveUntil=0,liveZoomTimer=null,pendingDepthRange=null;
+  const DEFAULT_LIVE_NETWORKS={
+    mainnet:{eth:'eth',wbtc:'wbtc',cbbtc:'cbbtc',link:'link',aave:'aave',cow:'cow',uni:'uni',ldo:'ldo',paxg:'paxg'},
+    base:{eth:'eth',cbbtc:'cbbtc',wbtc:'wbtc',aave:'aave',link:'link',cow:'cow',uni:'uni'},
+    arbitrum:{eth:'eth',wbtc:'wbtc',cbbtc:'cbbtc',arb:'arb',link:'link',aave:'aave',uni:'uni',cow:'cow'},
+    gnosis:{gno:'gno',weth:'eth',wbtc:'wbtc',cow:'cow',aave:'aave'},
+  };
+  let liveByNet={...DEFAULT_LIVE_NETWORKS},priceEpoch=0,priceTokenId=null,chartDragging=false,wheelActiveUntil=0,liveZoomTimer=null,pendingDepthRange=null;
   let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,settleData=null,pricePollTimer=null,pricePolling=false,livePriceRange=null,liveCommonCache=null,liveLegendVis={},liveLegendGrp={},liveZoomRAF=0,hoverActive=false,settleHoverTO=null,fillTop=5,fillColor='side',cexBandBps=0,bandOpen=false,bandPinned=false,bandHideTO=null,bandPanel=null;
   const escHtml=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
   const escSel=s=>(typeof CSS!=='undefined'&&CSS.escape)?CSS.escape(s):String(s).replace(/["\\]/g,'\\$&');
@@ -86,7 +91,7 @@
   }
   function updateURL(){const url=new URL(location.href);url.search='';if(NET)url.searchParams.set('chain',NET.key);url.searchParams.set('token',pair().id);if($('market').value!=='all')url.searchParams.set('quote',data.metadata[$('market').value].symbol);if(viewMode!=='depth'&&livePair()){url.searchParams.set('view',viewMode);if(priceRange&&priceRange!=='1h')url.searchParams.set('history',priceRange);}history.replaceState(null,'',url);}
   function resetLiveData(){priceEpoch++;priceData=null;histData=null;histAt=0;settleData=null;livePriceRange=null;liveLegendVis={};liveLegendGrp={};clearTimeout(liveZoomTimer);liveZoomTimer=null;}
-  function selectPair({skipRender=false}={}){renderTokenPicker();userViewport=null;livePriceRange=null;liveCommonCache=null;const p=pair();if(p.id!==priceTokenId){resetLiveData();priceTokenId=p.id;}renderConversions();$('window').value='quotes';$('depth').querySelector('[value=base]').textContent=p.base_symbol;$('reference').textContent=p.reference_available===false?'—':money(p.reference_usdc_equivalent);$('reference').title=p.reference_available===false?'Reference unavailable in latest auction':p.reference_usdc_equivalent+' USDC-equivalent per '+p.base_symbol;resetSelection();markets();if(p.default_quote&&[...$('market').options].some(o=>o.value===p.default_quote))$('market').value=p.default_quote;updateViewToggle();if(!skipRender){render();updateURL();}}
+  function selectPair({skipRender=false}={}){renderTokenPicker();userViewport=null;livePriceRange=null;liveCommonCache=null;const p=pair(),key=(NET?.key||'')+':'+p.id;if(key!==priceTokenId){resetLiveData();priceTokenId=key;}renderConversions();$('window').value='quotes';$('depth').querySelector('[value=base]').textContent=p.base_symbol;$('reference').textContent=p.reference_available===false?'—':money(p.reference_usdc_equivalent);$('reference').title=p.reference_available===false?'Reference unavailable in latest auction':p.reference_usdc_equivalent+' USDC-equivalent per '+p.base_symbol;resetSelection();markets();if(p.default_quote&&[...$('market').options].some(o=>o.value===p.default_quote))$('market').value=p.default_quote;updateViewToggle();if(!skipRender){render();updateURL();}}
   function updateViewToggle(){const el=$('viewModeFilter');if(!el)return;const canLive=livePair();el.hidden=!canLive;if(!canLive&&viewMode!=='depth'){viewMode='depth';$('viewMode').value='depth';stopPricePoll();}else if(canLive&&viewMode!=='depth'){startPricePoll();if(!priceData)pollPrice();}const isLive=canLive&&viewMode!=='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=!isLive;updateLiveChrome(isLive);}
   function renderConversions(){const entries=pair().conversions||[];$('conversionPanel').hidden=!entries.length;$('conversions').replaceChildren();for(const c of entries){const tr=cells($('conversions'),[c.symbol,fmt(c.eth_per_token,10),c.source?'Reference ⓘ':'—']);tr.title=c.source||'';tr.children[2].title=c.source||'';}}
   function resetSelection(){selectedTwap=null;$('takeOrder').hidden=false;$('detailTitle').textContent='Selected order';CowProTakeUI.clearOrder();bookView=null;selectedUid=null;$('orderDetail').hidden=true;$('orderSearch').value='';}
@@ -204,19 +209,22 @@
     if(/^0x[0-9a-f]{64}$/i.test(row.creation_tx||''))link(row.creation_url||tokenExplorer(row.creation_tx),'Registration ↗');
     const note=document.createElement('span');note.className='twap-scope';note.textContent='Scheduled flow · not funded order-book depth';note.title='A TWAP is a schedule of future swaps, not resting order-book liquidity. Swaps can expire or run short of funds, so execution is not guaranteed.';root.append(note);updateTwapTimes();
   }
-  // ── Live price views (supported mainnet tokens) ────────────────────────────
+  // ── Live price views (supported networks & tokens) ─────────────────────────
   // Two time-series orientations of the live price, sharing the order-book depth profile:
   //  • htime — time flows left→right, price is vertical, the depth chart rotated 90° on the right.
   //  • vtime — price is horizontal (as in the depth chart), time flows bottom→top ("moves up").
-  // Price comes from the same-origin feeds price/<token>.json, <token>-hist.json, <token>-settlements.json.
-  function livePairId(p){const cur=p||(data&&pair());return (NET&&NET.key==='mainnet'&&cur&&liveTokens.has(cur.id))?cur.id:null;}
+  // Shared CEX/hist feeds live at price/<feed>.json and <feed>-hist.json; settlements live at
+  // price/<token>-settlements.json (mainnet) or price/<network>/<token>-settlements.json (L2s).
+  function livePairId(p){const cur=p||(data&&pair()),net=NET&&NET.key;return (net&&cur&&liveByNet[net]&&Object.hasOwn(liveByNet[net],cur.id))?cur.id:null;}
+  function liveFeedId(pid){const net=NET&&NET.key;return (net&&liveByNet[net]&&liveByNet[net][pid])||pid;}
+  function liveSettleUrl(pid){const net=NET&&NET.key;return (net&&net!=='mainnet')?('price/'+net+'/'+pid+'-settlements.json'):('price/'+pid+'-settlements.json');}
   function livePair(){return Boolean(livePairId());}
   function liveTokenSym(){const p=data&&pair();if(!p)return 'ETH';return p.id==='eth'?'ETH':(p.base_symbol||p.id.toUpperCase());}
   function priceSeriesLines(){
     // Price-history line(s) for the selected History range. <=1h uses the live 1s feed
-    // (CEX median gold + Uniswap mid blue when available); >1h uses the Binance klines snapshot (one line).
+    // (CEX median gold + mainnet Uniswap mid blue when available); >1h uses the Binance klines snapshot (one line).
     if(priceRange==='5m'||priceRange==='1h'){
-      const cex=(priceData&&priceData.cex)||[],onc=(priceData&&priceData.onchain)||[];
+      const cex=(priceData&&priceData.cex)||[],onc=((!NET||NET.key==='mainnet')&&priceData&&priceData.onchain)||[];
       const nowRef=(priceData&&priceData.as_of)||Date.now();
       const cut=nowRef-(priceRange==='5m'?5:60)*60000;   // clip BOTH lines to the window using server as_of
       const fo=onc.filter(d=>d.t>=cut),fc=cex.filter(d=>d.t>=cut),lines=[];
@@ -508,7 +516,7 @@
         }
         return prev&&Math.abs(t-prev[0])<=maxDiff?prev[1]:null;
       };
-      const cexA=(priceData&&priceData.cex)||[],oncA=(priceData&&priceData.onchain)||[],rawD1=(histData&&histData.d1)||[];
+      const cexA=(priceData&&priceData.cex)||[],oncA=((!NET||NET.key==='mainnet')&&priceData&&priceData.onchain)||[],rawD1=(histData&&histData.d1)||[];
       const latP=priceData&&priceData.latest;
       const histD1=(rawD1.length&&latP&&Number.isFinite(latP.cex)&&Number.isFinite(latP.t)&&latP.t>rawD1[rawD1.length-1][0])
         ?[...rawD1,[latP.t,latP.cex]]:rawD1;
@@ -689,22 +697,23 @@
     const tid=livePairId();
     if(!tid||pricePolling||document.hidden)return;
     pricePolling=true;
-    const epoch=priceEpoch;
+    const epoch=priceEpoch,netKey=NET&&NET.key,fid=liveFeedId(tid),sUrl=liveSettleUrl(tid);
+    const stillSame=()=>epoch===priceEpoch&&netKey===(NET&&NET.key)&&tid===livePairId();
     try{
       const [pRes,sRes]=await Promise.all([
-        fetch('price/'+tid+'.json',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null),
-        fetch('price/'+tid+'-settlements.json',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null),
+        fetch('price/'+fid+'.json',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null),
+        fetch(sUrl,{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null),
       ]);
-      if(epoch!==priceEpoch||tid!==livePairId())return;
+      if(!stillSame())return;
       if(pRes)priceData=pRes;
       if(sRes)settleData=sRes;
       if(['24h','7d','30d'].includes(priceRange)&&(!histData||Date.now()-histAt>60000)){
         try{
-          const r=await fetch('price/'+tid+'-hist.json',{cache:'no-store'});
-          if(r.ok&&epoch===priceEpoch&&tid===livePairId()){histData=await r.json();histAt=Date.now();}
+          const r=await fetch('price/'+fid+'-hist.json',{cache:'no-store'});
+          if(r.ok&&stillSame()){histData=await r.json();histAt=Date.now();}
         }catch{}
       }
-      if(epoch!==priceEpoch||tid!==livePairId())return;
+      if(!stillSame())return;
       if(viewMode!=='depth'&&livePair()&&!hoverActive&&!bandOpen&&!chartDragging&&Date.now()>=wheelActiveUntil)renderLive({reuseCommon:true});
     }finally{pricePolling=false;}
   }
@@ -726,7 +735,7 @@
   }
   // Live views: only the shared PRICE axis is user-zoomable. Preserve the user's selected
   // [lo, hi] price bounds (including off-center zooms/pans) and rescale depth to that window.
-  function liveCenter(ref){const l=priceData&&priceData.latest;const m=l&&(Number.isFinite(l.onchain)?l.onchain:Number.isFinite(l.cex)?l.cex:null);return m||ref;}
+  function liveCenter(ref){const l=priceData&&priceData.latest,useOnc=!NET||NET.key==='mainnet';const m=l&&((useOnc&&Number.isFinite(l.onchain))?l.onchain:Number.isFinite(l.cex)?l.cex:null);return m||ref;}
   function handleLiveZoom(chart,event){
     const pk=viewMode==='htime'?'yaxis':'xaxis';
     if(event[pk+'.autorange'])livePriceRange=null;                          // double-click -> back to auto
@@ -1075,7 +1084,7 @@
     document.addEventListener('pointerdown',e=>{if(bandPanel&&!bandPanel.hidden&&!bandPanel.contains(e.target)&&e.target!==$('bandBtn')&&!$('bandBtn')?.contains(e.target))hideBandPanel();const fp=$('fillsPopover');if(fp&&!fp.hidden&&!fp.contains(e.target)&&e.target!==$('fillsBtn')&&!$('fillsBtn')?.contains(e.target))hideFillsPopover();});
     if($('fillColor'))$('fillColor').addEventListener('change',()=>{fillColor=$('fillColor').value;if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});
     if($('fillTop')){let fillRAF;$('fillTop').addEventListener('input',()=>{fillTop=+$('fillTop').value;if($('fillTopVal'))$('fillTopVal').textContent=fillTop;cancelAnimationFrame(fillRAF);fillRAF=requestAnimationFrame(()=>{if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});});}
-    if($('priceRange'))$('priceRange').addEventListener('change',async()=>{priceRange=$('priceRange').value;livePriceRange=null;const tid=livePairId();if(viewMode!=='depth'&&tid){const epoch=priceEpoch;if(['24h','7d','30d'].includes(priceRange)&&(!histData||Date.now()-histAt>60000)){try{const r=await fetch('price/'+tid+'-hist.json',{cache:'no-store'});if(r.ok&&epoch===priceEpoch&&tid===livePairId()){histData=await r.json();histAt=Date.now();}}catch{}}if(epoch===priceEpoch&&tid===livePairId()){renderLive({reuseCommon:true});pollPrice();}}updateURL();});
+    if($('priceRange'))$('priceRange').addEventListener('change',async()=>{priceRange=$('priceRange').value;livePriceRange=null;const tid=livePairId();if(viewMode!=='depth'&&tid){const epoch=priceEpoch,netKey=NET&&NET.key,fid=liveFeedId(tid);if(['24h','7d','30d'].includes(priceRange)&&(!histData||Date.now()-histAt>60000)){try{const r=await fetch('price/'+fid+'-hist.json',{cache:'no-store'});if(r.ok&&epoch===priceEpoch&&netKey===(NET&&NET.key)&&tid===livePairId()){histData=await r.json();histAt=Date.now();}}catch{}}if(epoch===priceEpoch&&netKey===(NET&&NET.key)&&tid===livePairId()){renderLive({reuseCommon:true});pollPrice();}}updateURL();});
     if($('fullscreen'))$('fullscreen').addEventListener('click',toggleFullscreen);
     document.addEventListener('fullscreenchange',()=>fsApply(document.fullscreenElement===document.querySelector('.chart-panel')));
     document.addEventListener('keydown',e=>{if(e.key==='Escape'){const fp=$('fillsPopover');if(bandPanel&&!bandPanel.hidden)hideBandPanel();else if(fp&&!fp.hidden)hideFillsPopover();else if(!document.fullscreenElement&&document.querySelector('.chart-panel.fullscreen'))fsApply(false);}});
@@ -1088,7 +1097,7 @@
     for(const id of ['depth','volumeScale','scale','window','nominal','dust','amm','twaps'])$(id).addEventListener('change',()=>{if(id==='window'||id==='scale')userViewport=null;if(id==='window'||id==='depth'||id==='volumeScale')livePriceRange=null;render({preserveViewport:id==='amm'});});
     document.addEventListener('visibilitychange',()=>{if(!document.hidden&&viewMode!=='depth'&&livePair())pollPrice();});
     $('json').addEventListener('click',()=>download('cowpro-pair-limit-funding.json','application/json',JSON.stringify(data,null,2)));$('svg').addEventListener('click',()=>Plotly.downloadImage('chart',{format:'svg',filename:'cowpro-pair-limit-depth'}));$('csv').addEventListener('click',()=>{const fields=['uid','owner','side','base_token','quote_symbol','kind','normalized_price','remaining_sell_atoms','remaining_buy_atoms','allocated_sell_atoms','allocated_base_atoms','allocated_quote_atoms','nominal_actual_base_atoms','allocated_actual_base_atoms','base_conversion','funding_status'];const cell=v=>{let s=String(v??'');if(/^[=+\-@\t\r]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"';};download('cowpro-pair-limit-orders.csv','text/csv',[fields,...latestRows.map(r=>fields.map(k=>r[k]))].map(r=>r.map(cell).join(',')).join('\r\n'));});let resizeTimer;window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if($('chart').data){if(viewMode!=='depth'&&livePair()){renderLive({reuseCommon:true});return;}const mobile=window.innerWidth<600,ref=Number(pair().reference_usdc_equivalent),annotations=($('chart').layout.annotations||[]).map(a=>a.text?.startsWith('Reference ')?{...a,xref:mobile?'paper':'x',x:mobile?1:($('scale').value==='log'?Math.log10(ref):ref),y:mobile?.98:1.02}:a);Plotly.relayout('chart',{'xaxis.nticks':mobile?3:8,height:chartHeight(),'margin.l':mobile?55:70,annotations});}},150);});
-    fetch('price/tokens.json',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{if(d&&Array.isArray(d.tokens)&&d.tokens.length){liveTokens=new Set(d.tokens);if(data){renderTokenPicker();updateViewToggle();}}}).catch(()=>{});
+    fetch('price/tokens.json',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{if(d&&d.networks&&typeof d.networks==='object'){liveByNet=d.networks;if(data){renderTokenPicker();updateViewToggle();}}else if(d&&Array.isArray(d.tokens)&&d.tokens.length){liveByNet={...liveByNet,mainnet:Object.fromEntries(d.tokens.map(t=>[t,t]))};if(data){renderTokenPicker();updateViewToggle();}}}).catch(()=>{});
     await loadNetwork(false);await pollSnapshot();setInterval(pollSnapshot,5000);setInterval(updateTwapTimes,30000);
   }
 

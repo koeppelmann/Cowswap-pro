@@ -124,9 +124,10 @@ def collect_markers(metadata,prices,pairs,block_number,block_hash,workdir,networ
             if pid in result and survey.get('unavailable_reason'):result[pid]=unavailable(survey['unavailable_reason'])
         header=rpc(url,'eth_getBlockByNumber',[pin,False],evidence)
         if not header or header['hash'].lower()!=block_hash.lower():raise ValueError('noncanonical_pool_state')
+        pair_pools=lambda pid:catalog['pairs'].get(pid) or (catalog['pairs'].get('weth',[]) if pid=='eth' else [])
         candidates={}
         for pair in pairs:
-            for candidate in catalog['pairs'].get(pair['id'],[]):
+            for candidate in pair_pools(pair['id']):
                 if candidate['address'] not in EXTERNAL_ORACLE_POOLS:candidates[candidate['address']]=candidate
         for reference in catalog.get('quote_references',[]):candidates[reference['address']]=reference
         answers={};selectors={}
@@ -200,7 +201,7 @@ def collect_markers(metadata,prices,pairs,block_number,block_hash,workdir,networ
         prepared=[];calls=[]
         for pair in pairs:
             base=pair['base_token'].lower()
-            for c in catalog['pairs'].get(pair['id'],[]):
+            for c in pair_pools(pair['id']):
                 a=c['address'];coins=decoded.get(a,[])
                 if base not in coins or any(decimals.get(t) is None for t in coins):continue
                 i=coins.index(base)
