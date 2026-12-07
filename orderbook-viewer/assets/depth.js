@@ -235,37 +235,36 @@
     const rawMax=visibleDepthMax(C.traces,priceRng,C.logFloor);
     const upper=((C.log?Math.log10(1+rawMax/C.logFloor):rawMax)*1.08)||1;
     const ticks=volumeTicks(rawMax,C.log,C.logFloor,C.base);
-    // Reference + AMM markers as lines across the depth panel only (perpendicular to price).
+    // Reference + AMM markers as lines across the whole plot at their price level.
     const priceLine=(pos,style)=>horizontal
-      ?{type:'line',yref:'y',y0:pos,y1:pos,xref:'x2 domain',x0:0,x1:1,...style}
-      :{type:'line',xref:'x',x0:pos,x1:pos,yref:'y domain',y0:0,y1:1,...style};
+      ?{type:'line',yref:'y',y0:pos,y1:pos,xref:'paper',x0:0,x1:1,...style}
+      :{type:'line',xref:'x',x0:pos,x1:pos,yref:'paper',y0:0,y1:1,...style};
     const shapes=[];
     if(C.hasReference&&C.ref>=priceRng[0]&&C.ref<=priceRng[1])shapes.push(priceLine(C.ref,{line:{color:'#8d9db8',width:1,dash:'dash'}}));
     if(C.amm){
       shapes.push(horizontal
-        ?{name:'amm-fee-band',type:'rect',yref:'y',y0:C.amm.bid,y1:C.amm.ask,xref:'x2 domain',x0:0,x1:1,fillcolor:'rgba(213,191,138,0.08)',line:{width:0},layer:'below'}
-        :{name:'amm-fee-band',type:'rect',xref:'x',x0:C.amm.bid,x1:C.amm.ask,yref:'y domain',y0:0,y1:1,fillcolor:'rgba(213,191,138,0.08)',line:{width:0},layer:'below'});
+        ?{name:'amm-fee-band',type:'rect',yref:'y',y0:C.amm.bid,y1:C.amm.ask,xref:'paper',x0:0,x1:1,fillcolor:'rgba(213,191,138,0.08)',line:{width:0},layer:'below'}
+        :{name:'amm-fee-band',type:'rect',xref:'x',x0:C.amm.bid,x1:C.amm.ask,yref:'paper',y0:0,y1:1,fillcolor:'rgba(213,191,138,0.08)',line:{width:0},layer:'below'});
       for(const [pos,dash,width] of [[C.amm.bid,'dot',1],[C.amm.ask,'dot',1],[C.amm.mid,'solid',1.5]])shapes.push(priceLine(pos,{line:{color:'#d5bf8a',width,dash}}));
     }
-    // Reuse the real depth traces unchanged for the vertical view; rotate them for the horizontal
-    // view (price→y shared, depth volume→x2) and flip the fill direction to match.
+    // ONE plot, shared PRICE axis, two value axes overlaid in the same box: time + order-book depth.
+    // Depth keeps its price coordinate on the shared axis; the price-history line is price-over-time.
     const depth=C.traces.map(t=>horizontal
       ?{...t,x:t.y,y:t.x,xaxis:'x2',yaxis:'y',fill:t.fill==='tozeroy'?'tozerox':t.fill}
-      :{...t,xaxis:'x',yaxis:'y'});
+      :{...t,xaxis:'x',yaxis:'y2'});
     const price=lines.map(l=>horizontal
       ?{type:'scatter',mode:'lines',x:l.t,y:l.p,xaxis:'x',yaxis:'y',line:{color:l.color,width:1.6,shape:l.step?'hv':'linear'},name:l.name,legendgroup:'price',hovertemplate:l.name+' $%{y:,.2f}<extra></extra>'}
-      :{type:'scatter',mode:'lines',x:l.p,y:l.t,xaxis:'x',yaxis:'y2',line:{color:l.color,width:1.6,shape:l.step?'vh':'linear'},name:l.name,legendgroup:'price',hovertemplate:l.name+' $%{x:,.2f}<extra></extra>'});
+      :{type:'scatter',mode:'lines',x:l.p,y:l.t,xaxis:'x',yaxis:'y',line:{color:l.color,width:1.6,shape:l.step?'vh':'linear'},name:l.name,legendgroup:'price',hovertemplate:l.name+' $%{x:,.2f}<extra></extra>'});
     const mobile=window.innerWidth<600,grid='#202027';
     const priceAx={title:{text:'Price · $ / '+symbol(),font:{size:11}},tickprefix:'$',tickformat:C.ref<0.001?'.3g':C.ref<10?',.4f':',.0f',showgrid:false,zeroline:false,range:priceRng,autorange:false};
     const timeAx={type:'date',gridcolor:grid,zeroline:false};
-    const volAx={title:{text:C.base?'Depth · '+symbol():'Depth · $',font:{size:10}},tickmode:'array',tickvals:ticks.tickvals,ticktext:ticks.ticktext,range:[0,upper],autorange:false,rangemode:'tozero',gridcolor:grid,zeroline:false};
-    // One integrated chart on a shared price axis: price-history fills most of it and flows into the
-    // depth strip at the "now" edge, where the latest price sits in the depth's bid/ask spread.
+    const volAx={tickmode:'array',tickvals:ticks.tickvals,ticktext:ticks.ticktext,autorange:false,rangemode:'tozero',showgrid:false,zeroline:false,title:{text:C.base?'Depth · '+symbol():'Depth · $',font:{size:10}}};
+    // Horizontal: price on y; time on the bottom x; depth on a top x, reversed so 0 depth is at the
+    // "now" (right) edge and the book grows back in price. Vertical: price on x; time on the left y
+    // (now at the bottom, reversed); depth on the right y. The two value axes overlay the same box.
     const layout=horizontal
-      // Time →, newest at the right edge; depth strip on the right sharing the price y-axis.
-      ?{yaxis:{...priceAx,domain:[0,1],anchor:'x'},xaxis:{...timeAx,domain:[0,0.84],anchor:'y',title:{text:'time →',font:{size:11}}},xaxis2:{...volAx,domain:[0.84,1],anchor:'y'}}
-      // Depth at the bottom; price-history above with NOW at the bottom (reversed), meeting the spread.
-      :{xaxis:{...priceAx,domain:[0,1],anchor:'y'},yaxis:{...volAx,domain:[0,0.32],anchor:'x'},yaxis2:{...timeAx,domain:[0.32,1],anchor:'x',autorange:'reversed',title:{text:'time · now ↓',font:{size:11}}}};
+      ?{yaxis:{...priceAx,domain:[0,1],anchor:'x'},xaxis:{...timeAx,domain:[0,1],anchor:'y',title:{text:'time →',font:{size:11}}},xaxis2:{...volAx,domain:[0,1],anchor:'y',overlaying:'x',side:'top',range:[upper,0]}}
+      :{xaxis:{...priceAx,domain:[0,1],anchor:'y'},yaxis:{...timeAx,domain:[0,1],anchor:'x',autorange:'reversed',title:{text:'time · now ↓',font:{size:11}}},yaxis2:{...volAx,domain:[0,1],anchor:'x',overlaying:'y',side:'right',range:[0,upper]}};
     const plotted=Plotly.react('chart',[...depth,...price],{paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:chartHeight(),margin:{l:mobile?55:70,r:22,t:34,b:48},legend:{orientation:'h',x:0,y:1.08,font:{size:11},tracegroupgap:12},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11},namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-eth-live'}});
     updateVisibleCount(priceRng);
     Promise.resolve(plotted).then(()=>bindChartHandlers($('chart')));
@@ -364,7 +363,7 @@
     bindCompactHover(chart);
     chart.on('plotly_click',event=>{const point=event.points?.[0];if(point?.data?.meta?.twap){showTwap(point.data.meta.scheduleId);return;}const uid=point?.customdata?.[1];if(uid)showOrder(uid);});
     chart.on('plotly_relayout',event=>{
-      if(yClamp||viewMode==='htime')return;
+      if(yClamp||viewMode!=='depth')return;   // live views own their axes; depth-rescale is depth-only
       const axis=chart._fullLayout?.xaxis||chart.layout?.xaxis;
       let range=event['xaxis.range']||((event['xaxis.range[0]']!=null&&event['xaxis.range[1]']!=null)?[event['xaxis.range[0]'],event['xaxis.range[1]']]:axis?.range);
       if(range&&$('scale').value==='log')range=range.map(v=>10**Number(v));
@@ -407,7 +406,7 @@
       $('ammHover').hidden=true;
       let nearest=null;
       for(let curveNumber=0;curveNumber<chart.data.length;curveNumber++){
-        const trace=chart.data[curveNumber];if(trace.visible==='legendonly'||trace.visible===false||trace.meta?.nominal||trace.meta?.twap)continue;
+        const trace=chart.data[curveNumber];if(trace.visible==='legendonly'||trace.visible===false||trace.meta?.nominal||trace.meta?.twap||!trace.customdata)continue;
         for(let pointNumber=0;pointNumber<trace.x.length;pointNumber++){
           const distance=Math.abs(axis.d2p(trace.x[pointNumber])-x);
           if(!nearest||distance<nearest.distance)nearest={curveNumber,pointNumber,distance};
