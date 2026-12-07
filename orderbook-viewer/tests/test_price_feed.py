@@ -411,6 +411,25 @@ class PriceFeedTests(unittest.TestCase):
         self.assertEqual(by_chain[1]['0x0000000000000000000000000000000000000001'], 'Rizzolver')
         self.assertEqual(by_chain[8453]['0x0000000000000000000000000000000000000002'], 'Rizzolver')
 
+        # Arbitrum RPC returns blockTimestamp='0x0' on eth_getLogs; must NOT record t=0 and prune all trades!
+        arb_cfg = price_feed.L2_CHAINS['arbitrum']
+        arb_usdc = '0xaf88d065e77c8cc2239327c5edb3a432268e5831'
+        arb_weth = '0x82af49447d8a07e3bd95bd0d56f35241523fbab1'
+        arb_log = mk_log(arb_weth, arb_usdc, 10**18, 1500 * 10**6, latest - 100, 0x75, 0)
+        arb_log['blockTimestamp'] = '0x0'
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(price_feed, '_settlement_logs', side_effect=lambda _r, f, t, _tp=None: [arb_log] if f <= latest - 100 <= t else []), \
+             patch.object(price_feed, '_block_time_ms', return_value=now_ms - 28_000), \
+             patch.object(price_feed, '_order_limit', return_value=1495.0):
+            arb_out = Path(td) / 'arbitrum' / 'eth-settlements.json'
+            price_feed.step_settlements(
+                'http://rpc.invalid', now_ms, latest, [], set(), {}, {}, {'last': 0, 'earliest': 0}, {},
+                arb_out, eth_usd_fn=lambda _t: 1500.0, chain_cfg=arb_cfg,
+            )
+            arb_eth = json.loads(arb_out.read_bytes())
+            self.assertEqual(len(arb_eth['trades']), 1)
+            self.assertEqual(arb_eth['trades'][0]['t'], now_ms - 28_000)
+
 
 if __name__ == '__main__':
     unittest.main()
