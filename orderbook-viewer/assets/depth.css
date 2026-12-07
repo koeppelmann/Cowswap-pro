@@ -77,3 +77,5 @@ main{max-width:1680px;padding:27px 32px 22px}header{margin-bottom:23px}h1{font-s
 body.chart-fs{overflow:hidden}
 .chart-panel.fullscreen{position:fixed;inset:0;z-index:2000;height:auto;margin:0;border-radius:0;border:0;background:var(--panel)}
 .chart-panel:fullscreen{background:var(--panel)}
+#fillFilter input[type=range]{accent-color:var(--accent);width:84px;height:4px;cursor:pointer;vertical-align:middle}
+#fillFilter #fillTopVal{font-variant-numeric:tabular-nums;color:var(--text);min-width:12px;text-align:right}
