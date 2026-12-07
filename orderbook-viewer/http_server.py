@@ -5,12 +5,15 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 from cache import RefreshRequests
 import networks
 from run import ALIASES
 
 NETWORKS=set(networks.ORDER)
+HASHED_ASSET=re.compile(r'\.[0-9a-f]{12}\.(?:js|css)$')
+LOOPBACK_HOSTS={'127.0.0.1','localhost','::1','[::1]'}
 
 
 class ReportHandler(SimpleHTTPRequestHandler):
@@ -31,11 +34,26 @@ class ReportHandler(SimpleHTTPRequestHandler):
         parts=urlsplit(self.path).path.strip('/').split('/')
         return 2<=len(parts)<=3 and parts[0] in ALIASES and parts[-1]=='refresh'
 
+    def end_headers(self):
+        self.send_header('X-Content-Type-Options','nosniff')
+        if self.command in ('GET','HEAD'):
+            path=urlsplit(self.path).path
+            if HASHED_ASSET.search(path):
+                self.send_header('Cache-Control','public, max-age=31536000, immutable')
+            elif not getattr(self,'_cache_control_sent',False):
+                self.send_header('Cache-Control','no-cache')
+        super().end_headers()
+
+    def list_directory(self,path):
+        self.send_error(404,'File not found')
+        return None
+
     def reply(self,status,data):
         raw=json.dumps(data).encode()
         self.send_response(status)
         self.send_header('Content-Type','application/json')
         self.send_header('Cache-Control','no-store')
+        self._cache_control_sent=True
         self.send_header('Content-Length',str(len(raw)))
         self.send_header('Connection','close')
         if status==429:self.send_header('Retry-After',str(data['retry_after']))
@@ -47,13 +65,19 @@ class ReportHandler(SimpleHTTPRequestHandler):
         # a reverse proxy that terminates TLS and mounts us under a path (the Next.js
         # /orderbook rewrite on cowswap.koeppelmann.dev), the browser's Origin uses the
         # public https host while our Host is the loopback upstream, so also accept an
-        # explicit VIEWER_PUBLIC_ORIGIN, and fall back to X-Forwarded-Host when present.
+        # explicit VIEWER_PUBLIC_ORIGIN, and only consult X-Forwarded-Host when our
+        # direct Host is loopback.
         origin=self.headers.get('Origin')
         if not origin:return False
+        parsed=urlsplit(origin)
+        if parsed.scheme not in ('http','https') or not parsed.netloc:return False
         allowed=os.environ.get('VIEWER_PUBLIC_ORIGIN')
         if allowed and origin==allowed:return True
-        host=(self.headers.get('X-Forwarded-Host') or self.headers.get('Host','')).split(',')[0].strip()
-        return bool(host) and urlsplit(origin).netloc==host
+        direct_host=self.headers.get('Host','').split(',')[0].strip()
+        forwarded=self.headers.get('X-Forwarded-Host','').split(',')[0].strip()
+        direct_name=urlsplit('http://'+direct_host).hostname if direct_host else None
+        host=forwarded if (forwarded and direct_name in LOOPBACK_HOSTS) else direct_host
+        return bool(host) and parsed.netloc==host
 
     def do_POST(self):
         target=self._refresh_target()
@@ -68,8 +92,14 @@ class ReportHandler(SimpleHTTPRequestHandler):
         status,data=target.request();self.reply(status,data)
 
     def do_GET(self):
+        self._cache_control_sent=False
         if self._is_refresh():self.reply(405,{'status':'post_required'});return
         super().do_GET()
+
+    def do_HEAD(self):
+        self._cache_control_sent=False
+        if self._is_refresh():self.reply(405,{'status':'post_required'});return
+        super().do_HEAD()
 
 
 def main():
