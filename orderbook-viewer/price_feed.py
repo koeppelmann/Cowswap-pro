@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -40,7 +41,7 @@ HIST = {'d1': ('5m', 288), 'd7': ('1h', 168), 'd30': ('4h', 180)}
 HIST_EVERY = 300.0       # refetch the historic series every ~5min
 UNI_POLL_EVERY = 4.0     # check for a new Ethereum block every ~4s
 
-# CoW settlements (GPv2) for ETH/stable, over the live ~1h window, keyed off on-chain Trade events.
+# CoW settlements (GPv2) for supported mainnet tokens/stable, over a rolling 24h window.
 SETTLEMENT = '0x9008D19f58AAbD9eD0D60971565AA8510560ab41'   # same address on every CoW chain
 # keccak256("Trade(address,address,address,uint256,uint256,uint256,bytes)")
 TRADE_TOPIC = '0xa07a543ab8a018198e99ca0184c93fe9050a79400a0a723441f84de1d972cc17'
@@ -53,6 +54,31 @@ CMS_SOLVERS_URL = ('https://cms.cow.fi/api/solvers?fields[0]=displayName'
                    '&pagination[pageSize]=200')
 SOLVERS_EVERY = 1800.0   # refresh the solver name map every ~30min
 WETH_ADDR = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
+# Mainnet Ethereum tokens with live CEX feeds, historic Binance klines, and 24h CoW GPv2 settlements.
+# CEX prices for all tokens are fetched in 3 single-request batch calls (Binance + Coinbase + Kraken),
+# and all GPv2 settlements come from the single existing eth_getLogs scan (zero extra RPC calls).
+TOKENS = [
+    {'id': 'eth', 'symbol': 'ETH', 'pair': 'ETH/USD', 'addr': WETH_ADDR, 'decimals': 18,
+     'binance': 'ETHUSDT', 'coinbase': 'ETH', 'kraken': 'ETHUSD', 'kraken_key': 'XETHZUSD', 'uni_pool': UNI_POOL},
+    {'id': 'wbtc', 'symbol': 'WBTC', 'pair': 'WBTC/USD', 'addr': '0x2260fac5e5542a773aa44fbcfedf7c193bc2c599', 'decimals': 8,
+     'binance': 'BTCUSDT', 'coinbase': 'BTC', 'kraken': 'XBTUSD', 'kraken_key': 'XXBTZUSD'},
+    {'id': 'cbbtc', 'symbol': 'cbBTC', 'pair': 'cbBTC/USD', 'addr': '0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf', 'decimals': 8,
+     'binance': 'BTCUSDT', 'coinbase': 'BTC', 'kraken': 'XBTUSD', 'kraken_key': 'XXBTZUSD'},
+    {'id': 'link', 'symbol': 'LINK', 'pair': 'LINK/USD', 'addr': '0x514910771af9ca656af840dff83e8264ecf986ca', 'decimals': 18,
+     'binance': 'LINKUSDT', 'coinbase': 'LINK', 'kraken': 'LINKUSD', 'kraken_key': 'LINKUSD'},
+    {'id': 'aave', 'symbol': 'AAVE', 'pair': 'AAVE/USD', 'addr': '0x7fc66500c84a76ad7e9c93437bfc5ac33e2ddae9', 'decimals': 18,
+     'binance': 'AAVEUSDT', 'coinbase': 'AAVE', 'kraken': 'AAVEUSD', 'kraken_key': 'AAVEUSD'},
+    {'id': 'cow', 'symbol': 'COW', 'pair': 'COW/USD', 'addr': '0xdef1ca1fb7fbcdc777520aa7f396b4e015f497ab', 'decimals': 18,
+     'binance': 'COWUSDT', 'coinbase': 'COW', 'kraken': 'COWUSD', 'kraken_key': 'COWUSD'},
+    {'id': 'uni', 'symbol': 'UNI', 'pair': 'UNI/USD', 'addr': '0x1f9840a85d5af5bf1d1762f925bdaddc4201f984', 'decimals': 18,
+     'binance': 'UNIUSDT', 'coinbase': 'UNI', 'kraken': 'UNIUSD', 'kraken_key': 'UNIUSD'},
+    {'id': 'ldo', 'symbol': 'LDO', 'pair': 'LDO/USD', 'addr': '0x5a98fcbea516cf06857215779fd812ca3bef1b32', 'decimals': 18,
+     'binance': 'LDOUSDT', 'coinbase': 'LDO', 'kraken': 'LDOUSD', 'kraken_key': 'LDOUSD'},
+    {'id': 'paxg', 'symbol': 'PAXG', 'pair': 'PAXG/USD', 'addr': '0x45804880de22913dafe09f4980848ece6ecbaf78', 'decimals': 18,
+     'binance': 'PAXGUSDT', 'coinbase': 'PAXG', 'kraken': None, 'kraken_key': None},
+]
+TOKEN_BY_ID = {t['id']: t for t in TOKENS}
+TOKEN_BY_ADDR = {t['addr'].lower(): t for t in TOKENS}
 STABLES = {'0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48': ('USDC', 6),
            '0xdac17f958d2ee523a2206206994597c13d831ec7': ('USDT', 6),
            '0x6b175474e89094c44da98b954eedeac495271d0f': ('DAI', 18)}
@@ -65,6 +91,19 @@ SETTLE_CHUNK = 120               # eth_getLogs block window per request
 SETTLE_BACKFILL_CHUNKS = 8       # backward chunks (~960 blocks ≈ 3.2h) per backfill tick
 SETTLE_MAX_AGE = 24 * 3600_000   # keep 24h of settlements (ms)
 SETTLE_LIMIT_BATCH = 40          # signed-limit lookups per tick (largest volume first)
+
+
+def _round_price(p):
+    if p is None:
+        return None
+    a = abs(p)
+    if a >= 100:
+        return round(p, 4)
+    if a >= 1:
+        return round(p, 5)
+    if a >= 0.01:
+        return round(p, 6)
+    return round(p, 8)
 
 
 def _opener():
@@ -90,6 +129,76 @@ def _coinbase():
 def _kraken():
     res = _get('https://api.kraken.com/0/public/Ticker?pair=ETHUSD')['result']
     return float(next(iter(res.values()))['c'][0])
+
+
+def _binance_batch(symbols):
+    q = urllib.parse.quote(json.dumps(sorted(set(symbols)), separators=(',', ':')))
+    rows = _get(f'https://api.binance.com/api/v3/ticker/price?symbols={q}', timeout=4.0)
+    return {r['symbol']: float(r['price']) for r in rows if r.get('symbol') and float(r.get('price', 0)) > 0}
+
+
+def _coinbase_batch(symbols):
+    rates = (_get('https://api.coinbase.com/v2/exchange-rates?currency=USD', timeout=4.0).get('data') or {}).get('rates') or {}
+    out = {}
+    for sym in set(symbols):
+        raw = rates.get(sym)
+        if raw:
+            val = float(raw)
+            if val > 0:
+                out[sym] = 1.0 / val
+    return out
+
+
+def _kraken_batch(pairs):
+    pair_list = sorted({p for p in pairs if p})
+    if not pair_list:
+        return {}
+    res = _get('https://api.kraken.com/0/public/Ticker?pair=' + ','.join(pair_list), timeout=4.0).get('result') or {}
+    return {k: float(v['c'][0]) for k, v in res.items() if isinstance(v, dict) and v.get('c') and float(v['c'][0]) > 0}
+
+
+def _cex_medians_batch(pool=None, tokens=None):
+    """Fetch CEX medians for all configured tokens in 3 parallel batch HTTP calls (1 per exchange)."""
+    tokens = tokens or TOKENS
+    bn_syms = [t['binance'] for t in tokens if t.get('binance')]
+    cb_syms = [t['coinbase'] for t in tokens if t.get('coinbase')]
+    kr_pairs = [t['kraken'] for t in tokens if t.get('kraken')]
+    sources = {'binance': {}, 'coinbase': {}, 'kraken': {}}
+    tasks = [('binance', _binance_batch, bn_syms), ('coinbase', _coinbase_batch, cb_syms), ('kraken', _kraken_batch, kr_pairs)]
+    if pool is not None:
+        futs = {pool.submit(fn, arg): name for name, fn, arg in tasks}
+        try:
+            for fut in as_completed(futs, timeout=4.5):
+                name = futs[fut]
+                try:
+                    sources[name] = fut.result() or {}
+                except Exception:
+                    pass
+        except TimeoutError:
+            pass
+    else:
+        for name, fn, arg in tasks:
+            try:
+                sources[name] = fn(arg) or {}
+            except Exception:
+                pass
+    out = {}
+    for t in tokens:
+        vals = []
+        p_bn = sources['binance'].get(t.get('binance'))
+        if p_bn and p_bn > 0:
+            vals.append(p_bn)
+        p_cb = sources['coinbase'].get(t.get('coinbase'))
+        if p_cb and p_cb > 0:
+            vals.append(p_cb)
+        kr_key = t.get('kraken_key') or t.get('kraken')
+        p_kr = sources['kraken'].get(kr_key) or sources['kraken'].get(t.get('kraken'))
+        if p_kr and p_kr > 0:
+            vals.append(p_kr)
+        med = _median(vals)
+        if med is not None:
+            out[t['id']] = (_round_price(med), len(vals))
+    return out
 
 
 def _median(values):
@@ -157,17 +266,17 @@ def _uni_mid(url, block_tag='latest'):
     return round(1e12 / (sp * sp), 4) if sp else None   # USDC 6dec / WETH 18dec -> 1e12
 
 
-def _klines(interval, limit):
-    rows = _get(f'https://api.binance.com/api/v3/klines?symbol=ETHUSDT&interval={interval}&limit={limit}', timeout=8)
+def _klines(interval, limit, symbol='ETHUSDT'):
+    rows = _get(f'https://api.binance.com/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}', timeout=8)
     # each row: [openTime, open, high, low, close, ...] -> [openTime(ms), close]
-    return [[int(r[0]), round(float(r[4]), 4)] for r in rows]
+    return [[int(r[0]), _round_price(float(r[4]))] for r in rows]
 
 
-def _history():
+def _history(symbol='ETHUSDT'):
     out = {}
     for key, (interval, limit) in HIST.items():
         try:
-            out[key] = _klines(interval, limit)
+            out[key] = _klines(interval, limit, symbol=symbol)
         except Exception:
             pass
     return out
@@ -204,7 +313,7 @@ def _block_time_ms(url, blk):
 
 
 def _decode_trade(lg):
-    """GPv2 Trade log -> an ETH/stable settlement {blk,side,exec,vol,quote,dec,uid}, or None."""
+    """GPv2 Trade log -> a supported token/stable settlement {token,blk,side,exec,vol,quote,dec,bdec,uid}, or None."""
     d = lg['data'][2:]
     w = lambda i: d[i * 64:(i + 1) * 64]
     sell = '0x' + w(0)[-40:]
@@ -214,26 +323,28 @@ def _decode_trade(lg):
     ulen = int(d[off:off + 64], 16)
     uid = '0x' + d[off + 64:off + 64 + ulen * 2]
     s, b = sell.lower(), buy.lower()
-    if s == WETH_ADDR and b in STABLES:
-        sym, dec = STABLES[b]; vol = buy_amt / 10 ** dec; px = vol / (sell_amt / 1e18); side = 'sell'
-    elif b == WETH_ADDR and s in STABLES:
-        sym, dec = STABLES[s]; vol = sell_amt / 10 ** dec; px = vol / (buy_amt / 1e18); side = 'buy'
+    if s in TOKEN_BY_ADDR and b in STABLES:
+        tok = TOKEN_BY_ADDR[s]; sym, dec = STABLES[b]; bdec = tok['decimals']
+        vol = buy_amt / 10 ** dec; px = vol / (sell_amt / 10 ** bdec); side = 'sell'
+    elif b in TOKEN_BY_ADDR and s in STABLES:
+        tok = TOKEN_BY_ADDR[b]; sym, dec = STABLES[s]; bdec = tok['decimals']
+        vol = sell_amt / 10 ** dec; px = vol / (buy_amt / 10 ** bdec); side = 'buy'
     else:
         return None
     if not (px > 0 and vol >= 1 and sell_amt > 0 and buy_amt > 0):
         return None
-    return {'blk': int(lg['blockNumber'], 16), 'side': side, 'exec': round(px, 2),
-            'vol': round(vol), 'quote': sym, 'dec': dec, 'uid': uid}
+    return {'token': tok['id'], 'blk': int(lg['blockNumber'], 16), 'side': side, 'exec': _round_price(px),
+            'vol': round(vol), 'quote': sym, 'dec': dec, 'bdec': bdec, 'uid': uid}
 
 
-def _order_limit(uid, side, dec):
-    """Signed limit price (stable per ETH) for an order, from the orderbook API; None on failure."""
+def _order_limit(uid, side, dec, base_dec=18):
+    """Signed limit price (stable per base token) for an order, from the orderbook API; None on failure."""
     try:
         o = _get('https://api.cow.fi/mainnet/api/v1/orders/' + uid, timeout=8)
         sa, ba = int(o['sellAmount']), int(o['buyAmount'])
-        if side == 'sell':      # sold WETH -> min stable/ETH willing to accept
-            return round((ba / 10 ** dec) / (sa / 1e18), 2)
-        return round((sa / 10 ** dec) / (ba / 1e18), 2)   # bought WETH -> max stable/ETH
+        if side == 'sell':      # sold base -> min stable/base willing to accept
+            return _round_price((ba / 10 ** dec) / (sa / 10 ** base_dec))
+        return _round_price((sa / 10 ** dec) / (ba / 10 ** base_dec))   # bought base -> max stable/base
     except Exception:
         return None
 
@@ -345,7 +456,7 @@ def _backfill_limits(settles, batch=SETTLE_LIMIT_BATCH):
     if not missing:
         return
     with ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
-        futs = {pool.submit(_order_limit, t['uid'], t['side'], t.get('dec', 6)): t for t in missing}
+        futs = {pool.submit(_order_limit, t['uid'], t['side'], t.get('dec', 6), t.get('bdec', 18)): t for t in missing}
         for fut, t in futs.items():
             try:
                 t['limit'] = fut.result()
@@ -354,9 +465,11 @@ def _backfill_limits(settles, batch=SETTLE_LIMIT_BATCH):
 
 
 def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_state, solver_names, settle_out):
-    """Advance live head scan + progressive 24h backward backfill, enrich limits, prune, and write JSON.
-    Returns True while historical backfill or limit enrichment still has work pending."""
+    """Advance live head scan + progressive 24h backward backfill across all supported mainnet tokens,
+    enrich limits, prune to 24h, and write per-token JSON files (<out_dir>/<id>-settlements.json).
+    Returns True while historical backfill or limit enrichment still has work pending (and made progress)."""
     target_earliest = max(1, latest - SETTLE_LOOKBACK_24H)
+    made_progress = False
     # 1. Head scan: always capture the latest ~1h (or delta since last) immediately so live view never waits.
     if not scan_state.get('last'):
         head_from = max(target_earliest, latest - SETTLE_LOOKBACK_FAST)
@@ -365,11 +478,13 @@ def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_sta
             scan_state['last'] = latest if ok else last_ok
             if not scan_state.get('earliest') or scan_state['earliest'] > head_from:
                 scan_state['earliest'] = head_from
+            made_progress = True
     elif latest > scan_state['last']:
         head_from = max(target_earliest, scan_state['last'] + 1)
         ok, last_ok = _scan_settlement_chunks(rpc, head_from, latest, settles, seen, by_uid, block_ts, latest, now)
         if last_ok >= head_from:
             scan_state['last'] = latest if ok else last_ok
+            made_progress = True
 
     # 2. Progressive backward backfill toward 24h (bounded chunks per tick to keep RPC gentle and UI responsive).
     earliest = scan_state.get('earliest') or 0
@@ -386,11 +501,15 @@ def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_sta
                 break
             _ingest_logs(logs, new_trades, seen, by_uid, block_ts)
             earliest = c_frm
+            made_progress = True
         _finalize_new_trades(rpc, new_trades, settles, by_uid, block_ts, latest, now)
         scan_state['earliest'] = earliest
 
-    # 3. Enrich signed limits (largest trades first), prune to 24h, sort chronologically, atomic write.
+    # 3. Enrich signed limits (largest trades first), prune to 24h, sort chronologically, atomic write per token.
+    missing_before = sum(1 for x in settles if 'limit' not in x)
     _backfill_limits(settles)
+    if missing_before > sum(1 for x in settles if 'limit' not in x):
+        made_progress = True
     cutoff = now - SETTLE_MAX_AGE
     settles[:] = [t for t in settles if t.get('t', now) >= cutoff]
     settles.sort(key=lambda x: (x.get('t', 0), x.get('uid', '')))
@@ -403,20 +522,34 @@ def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_sta
         del block_ts[k]
     sname = lambda t: solver_names.get((t.get('solverAddr') or '').lower()) if t.get('solverAddr') else None
     backfilling = (scan_state.get('earliest') or latest) > target_earliest
-    body = json.dumps({
-        'as_of': now, 'pair': 'ETH/USD', 'source': 'CoW GPv2 settlements',
-        'window_ms': SETTLE_MAX_AGE,
-        'from_block': scan_state.get('earliest') or None,
-        'to_block': scan_state.get('last') or None,
-        'backfilling': backfilling,
-        'trades': [{'t': t['t'], 'side': t['side'], 'exec': t['exec'],
-                    'limit': t.get('limit'), 'vol': t['vol'], 'quote': t['quote'],
-                    'uid': t['uid'], 'solver': sname(t), 'solverAddr': t.get('solverAddr'),
-                    **({'blk': t['blk']} if t.get('blk') else {})}
-                   for t in settles if 't' in t],
-    }, separators=(',', ':')).encode()
-    _atomic_write(settle_out, body)
-    return backfilling or any('limit' not in x for x in settles)
+    # Group trades by token id (legacy/untagged trades default to 'eth').
+    by_token = {tok['id']: [] for tok in TOKENS}
+    for t in settles:
+        if 't' not in t:
+            continue
+        tid = t.get('token') or 'eth'
+        if tid in by_token:
+            by_token[tid].append({
+                't': t['t'], 'side': t['side'], 'exec': t['exec'],
+                'limit': t.get('limit'), 'vol': t['vol'], 'quote': t['quote'],
+                'uid': t['uid'], 'solver': sname(t), 'solverAddr': t.get('solverAddr'),
+                **({'blk': t['blk']} if t.get('blk') else {}),
+            })
+    out_dir = settle_out.parent
+    for tok in TOKENS:
+        tid = tok['id']
+        path = settle_out if tid == 'eth' else (out_dir / f'{tid}-settlements.json')
+        body = json.dumps({
+            'as_of': now, 'pair': tok['pair'], 'source': 'CoW GPv2 settlements',
+            'window_ms': SETTLE_MAX_AGE,
+            'from_block': scan_state.get('earliest') or None,
+            'to_block': scan_state.get('last') or None,
+            'backfilling': backfilling,
+            'trades': by_token[tid],
+        }, separators=(',', ':')).encode()
+        _atomic_write(path, body)
+    # Only stay on the fast 2s backfill cadence if work remains AND this tick made progress (backs off to 15s on RPC errors).
+    return made_progress and (backfilling or any('limit' not in x for x in settles))
 
 
 def main():
@@ -428,66 +561,93 @@ def main():
     out_dir = args.public / 'price'
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / 'eth.json'
-    hist_out = out_dir / 'eth-hist.json'
     settle_out = out_dir / 'eth-settlements.json'
+    # Publish live-token manifest so the frontend discovers all supported Ethereum tokens dynamically.
+    manifest = {
+        'tokens': [t['id'] for t in TOKENS],
+        'specs': {t['id']: {'symbol': t['symbol'], 'pair': t['pair'], 'has_onchain': bool(t.get('uni_pool'))} for t in TOKENS},
+    }
+    _atomic_write(out_dir / 'tokens.json', json.dumps(manifest, separators=(',', ':')).encode())
+
     lock = threading.Lock()
-    cex = deque(maxlen=CEX_MAX)
+    cex_by_tok = {t['id']: deque(maxlen=CEX_MAX) for t in TOKENS}
     uni = deque(maxlen=UNI_MAX)
     last_block = [0]
     latest_seen_block = [0]
-    dirty = [False]
-    hist = {}
-    settles = []           # [{t,side,exec,limit,vol,quote,uid,dec,solverAddr,blk}], kept 24h
+    dirty_eth = [False]
+    hist_by_bn = {}        # binance symbol -> {'d1': ..., 'd7': ..., 'd30': ...}
+    settles = []           # [{token,t,side,exec,limit,vol,quote,uid,dec,bdec,solverAddr,blk}], kept 24h
     seen = set()           # order uids already captured
-    by_uid = {}            # uid -> trade dict (so a re-scan can backfill the solver on reloaded trades)
+    by_uid = {}            # uid -> trade dict
     block_ts = {}          # block number -> ms
     scan_state = {'last': 0, 'earliest': 0}
     solver_names = {}      # solver address (lowercase) -> display name (from the CoW CMS)
-    # Reload prior history so a restart never starts the chart blank.
-    if out.exists():
-        try:
-            prior = json.loads(out.read_bytes())
-            cex.extend(prior.get('cex', [])[-CEX_MAX:])
-            uni.extend(prior.get('onchain', [])[-UNI_MAX:])
-            last_block[0] = uni[-1]['block'] if uni else 0
-            latest_seen_block[0] = last_block[0]
-        except Exception:
-            pass
-    if hist_out.exists():
-        try:
-            hist = {k: v for k, v in json.loads(hist_out.read_bytes()).items() if k in HIST}
-        except Exception:
-            pass
-    if settle_out.exists():
-        try:
-            prior_s = json.loads(settle_out.read_bytes())
-            if isinstance(prior_s.get('from_block'), int) and prior_s['from_block'] > 0:
-                scan_state['earliest'] = prior_s['from_block']
-            if isinstance(prior_s.get('to_block'), int) and prior_s['to_block'] > 0:
-                scan_state['last'] = prior_s['to_block']
-            for t in prior_s.get('trades', []):
-                if t.get('uid') and t['uid'] not in seen:
-                    seen.add(t['uid'])
-                    dec = 18 if t.get('quote') == 'DAI' else 6
-                    d = {**t, 'dec': dec}; settles.append(d); by_uid[t['uid']] = d   # re-scan backfills solver
-        except Exception:
-            pass
+
+    # Reload prior history so a restart never starts any token's chart blank.
+    all_settle_files = all((out_dir / f'{t["id"]}-settlements.json').exists() for t in TOKENS)
+    for tok in TOKENS:
+        tid = tok['id']
+        p_file = out_dir / f'{tid}.json'
+        if p_file.exists():
+            try:
+                prior = json.loads(p_file.read_bytes())
+                cex_by_tok[tid].extend(prior.get('cex', [])[-CEX_MAX:])
+                if tid == 'eth':
+                    uni.extend(prior.get('onchain', [])[-UNI_MAX:])
+                    last_block[0] = uni[-1]['block'] if uni else 0
+                    latest_seen_block[0] = last_block[0]
+            except Exception:
+                pass
+        h_file = out_dir / f'{tid}-hist.json'
+        if h_file.exists() and tok['binance'] not in hist_by_bn:
+            try:
+                hist_by_bn[tok['binance']] = {k: v for k, v in json.loads(h_file.read_bytes()).items() if k in HIST}
+            except Exception:
+                pass
+        s_file = out_dir / f'{tid}-settlements.json'
+        if s_file.exists():
+            try:
+                prior_s = json.loads(s_file.read_bytes())
+                if tid == 'eth' and all_settle_files:
+                    if isinstance(prior_s.get('from_block'), int) and prior_s['from_block'] > 0:
+                        scan_state['earliest'] = prior_s['from_block']
+                    if isinstance(prior_s.get('to_block'), int) and prior_s['to_block'] > 0:
+                        scan_state['last'] = prior_s['to_block']
+                for t in prior_s.get('trades', []):
+                    if t.get('uid') and t['uid'] not in seen:
+                        seen.add(t['uid'])
+                        dec = 18 if t.get('quote') == 'DAI' else 6
+                        d = {**t, 'token': tid, 'dec': dec, 'bdec': tok['decimals']}
+                        settles.append(d); by_uid[t['uid']] = d
+            except Exception:
+                pass
 
     def write_settlements(now, latest):
         return step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_state, solver_names, settle_out)
 
     def hist_worker():
+        bn_syms = sorted({t['binance'] for t in TOKENS if t.get('binance')})
         while True:
             try:
-                fresh = _history()
-                for k, v in fresh.items():
-                    if v:
-                        hist[k] = v  # keep last-good for any range Binance failed on
-                if hist:
-                    body = json.dumps({'as_of': int(time.time() * 1000), 'pair': 'ETH/USD',
-                                       'source': 'Binance ETHUSDT klines', **hist},
-                                      separators=(',', ':')).encode()
-                    _atomic_write(hist_out, body)
+                with ThreadPoolExecutor(max_workers=4) as hpool:
+                    futs = {hpool.submit(_history, sym): sym for sym in bn_syms}
+                    for fut, sym in futs.items():
+                        try:
+                            fresh = fut.result() or {}
+                            cur = hist_by_bn.setdefault(sym, {})
+                            for k, v in fresh.items():
+                                if v:
+                                    cur[k] = v
+                        except Exception:
+                            pass
+                now_ms = int(time.time() * 1000)
+                for tok in TOKENS:
+                    h = hist_by_bn.get(tok['binance'])
+                    if h:
+                        body = json.dumps({'as_of': now_ms, 'pair': tok['pair'],
+                                           'source': f"Binance {tok['binance']} klines", **h},
+                                          separators=(',', ':')).encode()
+                        _atomic_write(out_dir / f"{tok['id']}-hist.json", body)
             except Exception:
                 pass
             time.sleep(HIST_EVERY)
@@ -502,7 +662,7 @@ def main():
                     if point is not None:
                         uni.append(point)
                         last_block[0] = updated
-                        dirty[0] = True
+                        dirty_eth[0] = True
             except Exception:
                 pass
             time.sleep(UNI_POLL_EVERY)
@@ -535,38 +695,47 @@ def main():
         threading.Thread(target=uni_worker, name='price-uni', daemon=True).start()
         threading.Thread(target=settle_worker, name='price-settle', daemon=True).start()
 
-    print(f'price feed -> {out}  interval={args.interval}s', flush=True)
+    print(f'price feed -> {out_dir} ({len(TOKENS)} tokens)  interval={args.interval}s', flush=True)
     cex_pool = ThreadPoolExecutor(max_workers=3)
+    tick_n = 0
     try:
         next_tick = time.monotonic()
         while True:
             now = int(time.time() * 1000)
+            tick_n += 1
             try:
-                price, sources = _cex_median(cex_pool)
+                medians = _cex_medians_batch(cex_pool)
             except Exception:
-                price, sources = None, 0
-            should_write = False
+                medians = {}
+            cutoff = now - WINDOW_MS
+            to_write = []
             with lock:
-                if price is not None:
-                    cex.append({'t': now, 'p': round(price, 4), 'n': sources})
-                    dirty[0] = True
-                cutoff = now - WINDOW_MS
-                _trim_window(cex, cutoff)
-                _trim_window(uni, cutoff)
-                if dirty[0] or not out.exists():
-                    cex_list = list(cex)
-                    uni_list = list(uni)
-                    dirty[0] = False
-                    should_write = True
-            if should_write:
+                for tok in TOKENS:
+                    tid = tok['id']
+                    series = cex_by_tok[tid]
+                    if tid in medians:
+                        px, srcs = medians[tid]
+                        series.append({'t': now, 'p': px, 'n': srcs})
+                        if tid == 'eth':
+                            dirty_eth[0] = True
+                    _trim_window(series, cutoff)
+                    if tid == 'eth':
+                        _trim_window(uni, cutoff)
+                        if dirty_eth[0] or not out.exists():
+                            to_write.append((tok, list(series), list(uni)))
+                            dirty_eth[0] = False
+                    elif tick_n % 2 == 0 or not (out_dir / f'{tid}.json').exists():
+                        to_write.append((tok, list(series), []))
+            for tok, cex_list, uni_list in to_write:
                 latest = {'cex': cex_list[-1]['p'] if cex_list else None,
                           'onchain': uni_list[-1]['p'] if uni_list else None, 't': now}
-                body = json.dumps({'as_of': now, 'pair': 'ETH/USD',
-                                   'sources': {'cex': 'median(Binance,Coinbase,Kraken)',
-                                               'onchain': 'Uniswap v3 USDC/WETH 0.05%'},
+                sources_meta = {'cex': 'median(Binance,Coinbase,Kraken)' if tok.get('kraken') else 'median(Binance,Coinbase)'}
+                if tok.get('uni_pool'):
+                    sources_meta['onchain'] = 'Uniswap v3 USDC/WETH 0.05%'
+                body = json.dumps({'as_of': now, 'pair': tok['pair'], 'sources': sources_meta,
                                    'cex': cex_list, 'onchain': uni_list, 'latest': latest},
                                   separators=(',', ':')).encode()
-                _atomic_write(out, body)
+                _atomic_write(out_dir / f"{tok['id']}.json", body)
             next_tick += args.interval
             sleep_for = next_tick - time.monotonic()
             if sleep_for < 0:

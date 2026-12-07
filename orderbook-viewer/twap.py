@@ -133,6 +133,18 @@ def _atomic(path,value):
         if temporary.exists():temporary.unlink()
 
 
+def _merge_gaps(gaps):
+    """Sort and coalesce overlapping or adjacent unscanned block intervals."""
+    clean=sorted(((int(g['from_block']),int(g['to_block'])) for g in gaps if isinstance(g,dict) and g.get('from_block') is not None and g.get('to_block') is not None and int(g['from_block'])<=int(g['to_block'])))
+    merged=[]
+    for frm,to in clean:
+        if merged and frm<=merged[-1][1]+1:
+            merged[-1]=(merged[-1][0],max(merged[-1][1],to))
+        else:
+            merged.append((frm,to))
+    return [{'from_block':frm,'to_block':to} for frm,to in merged]
+
+
 def collect_twap_schedules(metadata,block_number,block_hash,workdir,cache_root=None,network='mainnet'):
     cfg=networks.get(network);chain_id=cfg['chain_id']
     cow_prefix,token_base=networks.EXPLORERS.get(network,('','https://etherscan.io'))
@@ -168,7 +180,9 @@ def collect_twap_schedules(metadata,block_number,block_hash,workdir,cache_root=N
                 except BlockingIOError:
                     if time.monotonic()>=lock_deadline:raise
                     time.sleep(0.05)
-            path=store/'index.json';index=json.loads(path.read_text()) if path.exists() else None
+            path=store/'index.json'
+            try:index=json.loads(path.read_text()) if path.exists() else None
+            except (OSError,ValueError,TypeError):index=None
             if index:
                 anchor=rpc(url,'eth_getBlockByNumber',[hex(min(index['through_block'],block_number)),False])
                 if index['through_block']>block_number or not anchor or anchor['hash'].lower()!=index['through_hash'].lower():index=None
@@ -176,7 +190,8 @@ def collect_twap_schedules(metadata,block_number,block_hash,workdir,cache_root=N
             gaps=list(index.get('gaps',[])) if index else []
             log_url=url
             if block_number-start>2048:
-                if os.environ.get('TWAP_LOG_RPC'):log_url=os.environ['TWAP_LOG_RPC']
+                scoped_log_rpc=os.environ.get('TWAP_LOG_RPC_'+network.upper()) or (os.environ.get('TWAP_LOG_RPC') if network=='mainnet' else None)
+                if scoped_log_rpc:log_url=scoped_log_rpc
                 else:
                     gaps.append({'from_block':start,'to_block':block_number-2049});start=block_number-2048
             retained=[r for r in index['records'] if r.get('creation_block') is None or r['creation_block']<start] if index else []
@@ -195,6 +210,7 @@ def collect_twap_schedules(metadata,block_number,block_hash,workdir,cache_root=N
                 # incremental scans (~64 blocks) fit the node's limit.
                 logs=[];gaps.append({'from_block':start,'to_block':block_number})
                 retained=list(index['records']) if index else []
+            gaps=_merge_gaps(gaps)
             records,invalid_events,invalid_api=merge_candidates(retained,logs,api.get('records',[]),chain_id)
             index={'schema':1,'from_block':index['from_block'] if index else start,'through_block':block_number,'through_hash':block_hash,'gaps':gaps,'records':records}
             end=rpc(url,'eth_getBlockByNumber',[hex(block_number),False])
@@ -202,10 +218,11 @@ def collect_twap_schedules(metadata,block_number,block_hash,workdir,cache_root=N
             _atomic(path,index)
         finally:guard.close()
         rows=[];answers={}
+        batch_size=int(cfg.get('batch_size') or 160)
         def batch(calls):
             unique=list(dict.fromkeys(calls));unique=[c for c in unique if c not in answers]
-            for offset in range(0,len(unique),160):
-                part=unique[offset:offset+160]
+            for offset in range(0,len(unique),batch_size):
+                part=unique[offset:offset+batch_size]
                 raw=rpc(url,'eth_call',[{'to':MULTICALL,'data':'0x'+aggregate(part).hex(),'gas':'0x1c9c380'},pin])
                 answers.update(zip(part,decode(raw,len(part))))
         def read(target,data):

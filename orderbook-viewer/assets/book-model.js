@@ -3,14 +3,14 @@
   function buildBook(rows,{includeUnfunded=false,search='',baseDecimals,depthUnit='usd',metadata,quoteRates}){
     const quoteValue=row=>Number(row.allocated_quote_atoms)/10**metadata[row.quote_token].decimals*Number(quoteRates[row.quote_token]);
     const funded=row=>BigInt(row.allocated_sell_atoms)>0n;
-    const compare=(a,b,side)=>(Number(a.normalized_price)-Number(b.normalized_price))*(side==='bid'?-1:1)||a.uid.localeCompare(b.uid);
+    const compare=(a,b,side)=>{const pa=Number(a.normalized_price),pb=Number(b.normalized_price);if(pa!==pb)return (pa<pb?-1:1)*(side==='bid'?-1:1);return a.uid.localeCompare(b.uid);};
     const eligible=rows.filter(row=>funded(row)&&quoteValue(row)>=1);
     const bid=eligible.filter(row=>row.side==='bid').sort((a,b)=>compare(a,b,'bid'))[0];
     const ask=eligible.filter(row=>row.side==='ask').sort((a,b)=>compare(a,b,'ask'))[0];
     const bestBid=bid?Number(bid.normalized_price):null,bestAsk=ask?Number(ask.normalized_price):null;
     const mid=bid&&ask?(bestBid+bestAsk)/2:bid?bestBid:ask?bestAsk:null;
     const term=search.trim().toLowerCase();
-    const matches=row=>!term||[row.owner,row.uid,row.quote_symbol,metadata[row.base_token]?.symbol,row.normalized_price].some(value=>String(value).toLowerCase().includes(term));
+    const matches=row=>!term||[row.owner,row.uid,row.quote_symbol,metadata[row.base_token]?.symbol,row.normalized_price].some(value=>value!=null&&String(value).toLowerCase().includes(term));
     function sideRows(side){
       let total=0;
       const values=rows.filter(row=>row.side===side&&(includeUnfunded||funded(row))).sort((a,b)=>compare(a,b,side)).map(order=>{

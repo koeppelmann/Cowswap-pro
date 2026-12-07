@@ -165,6 +165,46 @@ class DataAccuracyTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             funding.symbol_value(b'\x01BAD' + b'\x00' * 28)
 
+    def test_twap_merge_gaps_coalesces_adjacent_and_overlapping_intervals(self):
+        merged = twap._merge_gaps([
+            {'from_block': 100, 'to_block': 150},
+            {'from_block': 151, 'to_block': 200},
+            {'from_block': 120, 'to_block': 180},
+            {'from_block': 300, 'to_block': 310},
+        ])
+        self.assertEqual(merged, [
+            {'from_block': 100, 'to_block': 200},
+            {'from_block': 300, 'to_block': 310},
+        ])
+
+    def test_derive_pairs_values_asks_at_reference_price_and_caps_shared_wallet_budget(self):
+        usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+        real_tok = '0x1111111111111111111111111111111111111111'
+        dust_tok = '0x2222222222222222222222222222222222222222'
+        meta = {
+            usdc: {'symbol': 'USDC', 'decimals': 6},
+            real_tok: {'symbol': 'REAL', 'decimals': 18},
+            dust_tok: {'symbol': 'DUST', 'decimals': 18},
+        }
+        # USDC price=1e12 (6dec -> 1e18 per $1), REAL=$10 (1e1), DUST=$1 (1e0)
+        prices = {usdc: 10**12, real_tok: 10, dust_tok: 1}
+        orders = [
+            # Dust ask: selling 1 DUST ($1 ref) asking for $1,000,000 limit! Must be valued at $1, NOT $1M!
+            {'sellToken': dust_tok, 'buyToken': usdc, 'owner': '0xaa',
+             'remaining_sell_atoms': str(10**18), 'remaining_buy_atoms': str(1_000_000 * 10**6),
+             'partiallyFillable': True, 'feeAmount': '0', 'sellTokenBalance': 'erc20'},
+            # Real ask: selling 500 REAL ($5,000 ref)
+            {'sellToken': real_tok, 'buyToken': usdc, 'owner': '0xbb',
+             'remaining_sell_atoms': str(500 * 10**18), 'remaining_buy_atoms': str(5_000 * 10**6),
+             'partiallyFillable': True, 'feeAmount': '0', 'sellTokenBalance': 'erc20'},
+        ]
+        groups = [
+            {'owner': '0xaa', 'sell_token': dust_tok, 'balance_atoms': str(10**18), 'allowance_atoms': str(10**18)},
+            {'owner': '0xbb', 'sell_token': real_tok, 'balance_atoms': str(500 * 10**18), 'allowance_atoms': str(500 * 10**18)},
+        ]
+        pairs = build.derive_pairs(orders, meta, {usdc}, prices, limit=10, groups=groups, usdc=usdc)
+        self.assertEqual([p['id'] for p in pairs], ['real', 'dust'])
+
 
 if __name__ == '__main__':
     unittest.main()

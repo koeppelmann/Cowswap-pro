@@ -3,11 +3,11 @@
   const $=id=>document.getElementById(id),M=window.CowProTake,cache=new Map();
   let row=null,metadata=null,controller=null,reserveVersion=0,cooldown=0,lastRequest=0,requestEpoch=0;
   const reasons={missing_terms:'Waiting for refreshed signed terms',expired:'Order has expired',not_yet_valid:'Order is not valid yet',conditional_funding:'Funding depends on unverified hooks',unfunded:'No funded amount available',incomplete_fok:'Full-fill order is not fully funded',native_eth_sell:'Counter-order would sell native ETH. Wrap to WETH and review separately in CoW.',explicit_fee_unsupported:'Explicit signed fees need separate review',rounding_zero:'Funded amount is too small',invalid_overlap:'Use whole basis points from 0 to 10000',invalid_amount:'Check amount precision',unsupported_tokens:'Token metadata unavailable',incompatible_limits:'Counter limit does not overlap the signed limit'};
-  function model(){if(!row)return{enabled:false,reason:'unfunded'};try{const sell=row.buy_token?.toLowerCase();return M.buildCounterOrder(row,{metadata,overlapBps:Number($('takeOverlap').value),makerFeeBps:Number($('takeMakerFee').value),counterFeeBps:Number($('takeCounterFee').value),bufferBps:Number($('takeBuffer').value),extraSellAtoms:sell?M.parseAtoms($('takeReserve').value||'0',metadata[sell].decimals):'0',chainId:(window.CowProNet&&window.CowProNet.chain_id)||1});}catch{return{enabled:false,reason:'invalid_amount'};}}
+  function model(){if(!row)return{enabled:false,reason:'unfunded'};try{const sell=row.buy_token?.toLowerCase();const extra=sell&&metadata?.[sell]?M.parseAtoms($('takeReserve').value||'0',metadata[sell].decimals):'0';return M.buildCounterOrder(row,{metadata,overlapBps:Number($('takeOverlap').value),makerFeeBps:Number($('takeMakerFee').value),counterFeeBps:Number($('takeCounterFee').value),bufferBps:Number($('takeBuffer').value),extraSellAtoms:extra,chainId:(window.CowProNet&&window.CowProNet.chain_id)||1});}catch{return{enabled:false,reason:'invalid_amount'};}}
   function render(){
     const value=model();$('takeOpen').removeAttribute('href');$('takeOpen').setAttribute('aria-disabled',String(!value.enabled));
     $('takeError').textContent=value.enabled?'':reasons[value.reason]||'Order cannot be prepared';
-    if(!value.enabled){$('takeSell').textContent='—';$('takeBuy').textContent='—';return value;}
+    if(!value.enabled){$('takeSell').textContent='—';$('takeBuy').textContent='—';$('takeBase').textContent='—';$('takeRoom').textContent='';$('takeRoom').classList.remove('warning');$('takeBreakdown').textContent='';$('takePrice').textContent='';return value;}
     $('takeSell').textContent=value.sellAmount+' '+metadata[value.sellToken].symbol;$('takeBuy').textContent=value.buyAmount+' '+metadata[value.buyToken].symbol;
     $('takeReserveLabel').textContent='Network allowance · '+metadata[value.sellToken].symbol;
     $('takeBase').textContent=M.formatAtoms(value.baseSellAtoms,metadata[value.sellToken].decimals)+' '+metadata[value.sellToken].symbol;
@@ -21,7 +21,7 @@
     $('takeRoom').classList.toggle('warning',BigInt(value.extraAtoms)===0n);return value;
   }
   async function estimate(){
-    const value=render();if(!value.enabled)return;const key=value.sellToken+':'+value.buyToken+':'+value.buyAtoms;
+    const value=render();if(!value.enabled)return;const slug=(window.CowProNet&&window.CowProNet.slug)||'mainnet';const key=slug+':'+value.sellToken+':'+value.buyToken+':'+value.buyAtoms;
     const apply=quote=>{const current=model();if(!row||row.uid!==uid||!current.enabled||current.buyAtoms!==value.buyAtoms||current.sellToken!==value.sellToken||current.buyToken!==value.buyToken)return;$('takeFeeStatus').textContent='Indicative quote fee '+M.formatAtoms(quote.feeAtoms,metadata[value.sellToken].decimals)+' '+metadata[value.sellToken].symbol;
       $('takeFeeStatus').title='Public zero-address market quote, not the actual cost or fee policies of matching both orders. Network allowance defaults to 2× this estimate; protocol allowances and buffer are added separately. Final wallet-specific fees and limit price must be reviewed in CoW.';
       if(version===reserveVersion){$('takeReserve').value=M.formatAtoms((2n*BigInt(quote.feeAtoms)).toString(),metadata[value.sellToken].decimals);render();}};

@@ -16,6 +16,8 @@ import urllib.request
 
 USER_AGENT = 'cowpro-orderbook-viewer/1.0'
 MAX_BODY_BYTES = 16 * 1024 * 1024
+BODY_CACHE_MAX_AGE = 3600
+_LAST_PRUNE = 0.0
 
 
 class DeadlineExceeded(RuntimeError):
@@ -70,8 +72,10 @@ def _state(deadline=None):
                     state = {}
             except (OSError, ValueError):
                 state = {}
+            before = json.dumps(state, sort_keys=True)
             yield state
-            _atomic(path, state)
+            if json.dumps(state, sort_keys=True) != before:
+                _atomic(path, state)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -120,11 +124,33 @@ def cooldown(headers):
 
 
 def reset_backoff():
-    """Reset exponential backoff after a successful CoW API response."""
-    with _state(time.monotonic() + 2) as state:
-        if state.get('backoff_seconds', 30) != 30 or state.get('cooldown_until', 0) != 0:
-            state['backoff_seconds'] = 30
-            state['cooldown_until'] = 0
+    """Reset exponential backoff after a successful CoW API response (best-effort)."""
+    try:
+        with _state(time.monotonic() + 2) as state:
+            if state.get('backoff_seconds', 30) != 30 or state.get('cooldown_until', 0) != 0:
+                state['backoff_seconds'] = 30
+                state['cooldown_until'] = 0
+    except DeadlineExceeded:
+        pass
+
+
+def _prune_body_cache(directory):
+    """Prune stale per-URL body-*.json files older than BODY_CACHE_MAX_AGE so per-UID lookups don't leak inodes."""
+    global _LAST_PRUNE
+    now = time.time()
+    if now - _LAST_PRUNE < 300:
+        return
+    _LAST_PRUNE = now
+    cutoff = now - BODY_CACHE_MAX_AGE
+    try:
+        for path in directory.glob('body-*.json'):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def get_json(url, *, refresh=False, deadline=None):
@@ -166,4 +192,5 @@ def get_json(url, *, refresh=False, deadline=None):
         raise RuntimeError('cow_api_invalid_json') from None
     reset_backoff()
     _atomic(cache, {'at': time.time(), 'body': result})
+    _prune_body_cache(cache.parent)
     return result

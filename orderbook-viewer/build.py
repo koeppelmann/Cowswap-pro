@@ -60,8 +60,7 @@ def dexscreener_prices(addresses,chain_id):
             try:px=float(pair['priceUsd']) if pair.get('priceUsd') is not None else None
             except (ValueError,TypeError):px=None
             prev_px,prev_liq=out[base]
-            if liq>=prev_liq and px and px>0:out[base]=(px,liq)
-            elif liq>prev_liq:out[base]=(prev_px,liq)
+            if px and px>0 and liq>=prev_liq:out[base]=(px,liq)
     return out
 
 def slugify(symbol,address,seen):
@@ -104,13 +103,16 @@ def derive_pairs(orders,metadata,stables,prices,limit=50,*,groups=None,usdc=USDC
             avail=cap.get((owner,s),0)
             if avail<=0 or (not o.get('partiallyFillable',True) and avail<rem_sell):continue
             alloc_sell=min(rem_sell,avail)
-            stable_atoms=alloc_sell if stable==s else rem_buy*alloc_sell//rem_sell
+            cap[(owner,s)]=avail-alloc_sell
         else:
-            stable_atoms=rem_sell if stable==s else rem_buy
-        if usd_denom and prices.get(stable,0)>0:
-            usd_val=stable_atoms*prices[stable]/usd_denom
+            alloc_sell=rem_sell
+        if stable==s:
+            if usd_denom and prices.get(stable,0)>0:usd_val=alloc_sell*prices[stable]/usd_denom
+            else:usd_val=alloc_sell/10**int(meta[stable]['decimals'])
         else:
-            usd_val=stable_atoms/10**int(meta[stable]['decimals'])
+            # Value asks at CoW reference price (not arbitrary maker signed limit price).
+            if usd_denom and prices.get(base,0)>0:usd_val=alloc_sell*prices[base]/usd_denom
+            else:usd_val=(rem_buy*alloc_sell//rem_sell)/10**int(meta[stable]['decimals'])
         size[base]=size.get(base,0.0)+usd_val
     ranked=sorted((b for b,usd in size.items() if usd>=1.0),key=lambda b:-size[b])[:limit]
     pairs=[];seen={'eth'}
@@ -151,7 +153,9 @@ def build_snapshot(work,*,source_dir=None,funding_dir=None,network='mainnet'):
     # the slower TWAP/AMM collection, so build latency doesn't count against the auction's
     # age (testnets get a wider window via max_staleness).
     ref=state['reference_state']
-    if cfg.get('evm',True):assert -60<=time.time()-ref['timestamp']<=cfg.get('max_staleness',900)
+    if cfg.get('evm',True):
+        age=time.time()-ref['timestamp'];max_stale=cfg.get('max_staleness',900)
+        assert -60<=age<=max_stale, f'snapshot_stale: age={int(age)}s max={max_stale}s'
     orders=state['orders']
     # Mainnet keeps its curated static book + allocator's built-in constants (unchanged);
     # other networks derive ranked pairs and pass their own stables + USD anchor with the
@@ -240,6 +244,7 @@ def build_snapshot(work,*,source_dir=None,funding_dir=None,network='mainnet'):
     # $874M phantom. For any non-mainnet EVM pair with >$50k estimated sell volume, cross-
     # check against DexScreener in one batched call; drop the reference if no liquid pool
     # exists (<$5k liquidity) or the liquid price disagrees by >50x.
+    rejected_refs=set()
     if network!='mainnet' and cfg.get('evm',True) and cfg.get('chain_id') in DEXSCREENER_CHAINS:
         suspects=[]
         for p in pairs:
@@ -254,13 +259,15 @@ def build_snapshot(work,*,source_dir=None,funding_dir=None,network='mainnet'):
                     ext_px,max_liq=checked.get(p['base_token'].lower(),(None,0.0))
                     if max_liq<EVM_REF_MIN_LIQ_USD or not ext_px or not (ext_px/50<=ref_val<=ext_px*50):
                         p['reference_available']=False;p['reference_usdc_equivalent']='1'
+                        rejected_refs.add(p['base_token'].lower())
     # Attach schedules to their pairs (all networks). Isolate like the collector: a
     # normalize-side error degrades to no schedules rather than stalling the whole book
     # refresh (validate_snapshot would else reject a partially-attached book). Mainnet
     # keeps its curated stable set; other networks pass the derived one.
+    twap_prices={k:v for k,v in prices.items() if k not in rejected_refs}
     try:
         stable_tokens=set(json.loads((networks.config_dir('mainnet')/'catalog.json').read_bytes())['stable_tokens']) if network=='mainnet' else stables
-        twap_coverage=attach_schedules(pairs,twaps,metadata,prices,stable_tokens,rates,lambda base,family:mode([],base,family),usdc,weth)
+        twap_coverage=attach_schedules(pairs,twaps,metadata,twap_prices,stable_tokens,rates,lambda base,family:mode([],base,family),usdc,weth)
     except Exception:
         for p in pairs:p.pop('twap_schedules',None)
         twap_coverage={'status':'unavailable'}
