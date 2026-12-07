@@ -1,5 +1,6 @@
 """Public CoW reads with process-shared pacing and server-directed cooldown."""
 import contextlib
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 import fcntl
 import hashlib
@@ -63,7 +64,12 @@ def _state(deadline=None):
                 time.sleep(.05)
         path = directory / 'limiter.json'
         try:
-            state = json.loads(path.read_text()) if path.exists() else {}
+            try:
+                state = json.loads(path.read_text()) if path.exists() else {}
+                if not isinstance(state, dict):
+                    state = {}
+            except (OSError, ValueError):
+                state = {}
             yield state
             _atomic(path, state)
         finally:
@@ -101,13 +107,24 @@ def cooldown(headers):
                 retry = 0
         except (ValueError, TypeError):
             try:
-                retry = max(0, parsedate_to_datetime(value).timestamp() - now)
+                dt = parsedate_to_datetime(value)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                retry = max(0, dt.timestamp() - now)
             except (ValueError, TypeError, OverflowError):
                 retry = 0
     with _state(time.monotonic() + 2) as state:
         delay = min(300, max(60, float(state.get('backoff_seconds', 30)) * 2))
         state['backoff_seconds'] = delay
         state['cooldown_until'] = max(float(state.get('cooldown_until', 0)), now + delay, now + retry)
+
+
+def reset_backoff():
+    """Reset exponential backoff after a successful CoW API response."""
+    with _state(time.monotonic() + 2) as state:
+        if state.get('backoff_seconds', 30) != 30 or state.get('cooldown_until', 0) != 0:
+            state['backoff_seconds'] = 30
+            state['cooldown_until'] = 0
 
 
 def get_json(url, *, refresh=False, deadline=None):
@@ -147,5 +164,6 @@ def get_json(url, *, refresh=False, deadline=None):
         result = json.loads(body)
     except (ValueError, UnicodeError):
         raise RuntimeError('cow_api_invalid_json') from None
+    reset_backoff()
     _atomic(cache, {'at': time.time(), 'body': result})
     return result

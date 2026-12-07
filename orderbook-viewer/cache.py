@@ -1,5 +1,5 @@
 """Atomic last-good depth snapshots with one paced background refresh."""
-import fcntl,hashlib,json,os,re,shutil,threading,time,uuid
+import fcntl,hashlib,json,os,re,shutil,sys,threading,time,traceback,uuid
 from decimal import Decimal
 from pathlib import Path
 
@@ -86,18 +86,35 @@ class SnapshotCache:
         (self.root/'snapshots').mkdir(exist_ok=True)
         self.requests=RefreshRequests(self.root)
         self._lock=threading.Lock();self._stop=threading.Event();self._thread=None
-        self._state={'refreshing':False,'last_error':None,'last_success':None,'snapshot_id':None,'summary':None,'refresh_seconds':refresh_seconds}
+        self._state={'refreshing':False,'last_error':None,'last_success':None,'snapshot_id':None,'generated_at':None,'summary':None,'refresh_seconds':refresh_seconds}
         state=self.root/'state.json'
         if state.exists():
-            old=json.loads(state.read_bytes());self._state.update({k:old.get(k)for k in ('last_success','snapshot_id','summary')})
-        # Always prefer the summary from the durable cached book, so a restart (or a reset
+            try:
+                old=json.loads(state.read_bytes());self._state.update({k:old.get(k)for k in ('last_success','snapshot_id','generated_at','summary')})
+            except (OSError,ValueError):pass
+        # Always prefer the summary/generated_at from the durable cached book, so a restart (or a reset
         # state.json) immediately serves the previous network-picker stats rather than blanks
         # until each network re-refreshes. The book is the source of truth; state.json is a cache.
         book=self.outdir/'orderbook.json'
         if book.exists():
-            try:self._state['summary']=json.loads(book.read_bytes()).get('summary') or self._state['summary']
+            try:
+                cached=json.loads(book.read_bytes())
+                self._state['summary']=cached.get('summary') or self._state['summary']
+                if cached.get('generated_at') is not None:self._state['generated_at']=cached['generated_at']
             except Exception:pass
+        self._cleanup_orphaned_work()
         self._write_state()
+
+    def _cleanup_orphaned_work(self):
+        """Remove leftover work-* directories from prior SIGKILLed runs if no refresh is active."""
+        with (self.root/'refresh.lock').open('a') as lock:
+            try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:return
+            try:
+                for path in self.root.glob('work-*'):
+                    if path.is_dir():shutil.rmtree(path,ignore_errors=True)
+            finally:
+                fcntl.flock(lock,fcntl.LOCK_UN)
 
     def _atomic(self,path,raw):
         temporary=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
@@ -132,16 +149,25 @@ class SnapshotCache:
             target=self.root/'snapshots'/(str(int(time.time()))+'-'+digest[:16]+'.json')
             self._atomic(target,raw)
             link=self.outdir/('book-'+uuid.uuid4().hex+'.tmp');link.symlink_to(target.resolve());os.replace(link,self.outdir/'orderbook.json')
-            self._state.update(last_success=time.time(),snapshot_id=digest,last_error=None,summary=book.get('summary'))
+            self._state.update(last_success=time.time(),snapshot_id=digest,generated_at=book.get('generated_at'),last_error=None,summary=book.get('summary'))
             for path in sorted((self.root/'snapshots').glob('*.json'),key=lambda p:p.stat().st_mtime,reverse=True)[24:]:path.unlink()
             return True
         except Exception as error:
             self._state['last_error']=type(error).__name__
+            tb=traceback.extract_tb(error.__traceback__)
+            loc=f'{Path(tb[-1].filename).name}:{tb[-1].lineno}' if tb else ''
+            msg=str(error)
+            detail=f'{type(error).__name__}'+(f' ({loc})' if loc else '')+(f': {msg[:240]}' if msg else '')
+            print(f'[cache:{self.root.name}] refresh failed: {detail}',file=sys.stderr,flush=True)
             return False
         finally:
-            if work is not None:shutil.rmtree(work)
+            if work is not None:shutil.rmtree(work,ignore_errors=True)
+            # Release refresh.lock BEFORE clearing refreshing/writing status.json so any
+            # concurrent reload request that observes refreshing=False can immediately
+            # queue refresh-request.json instead of racing the lock and being dropped.
+            lock.close()
             if locked:self._state['refreshing']=False;self._write_state()
-            lock.close();self._lock.release()
+            self._lock.release()
 
     def start(self,initial_delay=0):
         if self._thread and self._thread.is_alive():return

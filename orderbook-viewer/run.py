@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from urllib.parse import urlsplit
 
 APP = Path(__file__).resolve().parent
@@ -74,28 +75,44 @@ def main():
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    commands = [
+    core_commands = [
         [sys.executable, '-u', str(APP / 'service.py'), '--root', str(root)],
         [sys.executable, '-u', str(APP / 'http_server.py'), '--bind', args.bind,
          '--port', str(args.port), '--directory', str(site), '--cache-root', str(root)],
-        # Live ETH/USD price feed (CEX median + Uniswap mid) → public/price/eth.json,
-        # served same-origin at /pro/price/eth.json for the time-series views.
-        [sys.executable, '-u', str(APP / 'price_feed.py'), '--public', str(root / 'public')],
     ]
-    children = []
+    # Live ETH/USD price feed is optional: if it exits, restart it with backoff
+    # instead of taking down the core order-book viewer.
+    feed_command = [sys.executable, '-u', str(APP / 'price_feed.py'), '--public', str(root / 'public')]
+    core_children = []
+    feed_child = None
+    feed_restart_at = 0.0
+    feed_backoff = 2.0
     result = 0
     try:
-        for command in commands:
-            children.append(subprocess.Popen(command, cwd=APP))
+        for command in core_commands:
+            core_children.append(subprocess.Popen(command, cwd=APP))
+        feed_child = subprocess.Popen(feed_command, cwd=APP)
         host = '127.0.0.1' if args.bind == '0.0.0.0' else args.bind
         print(f'cowpro order book: http://{host}:{args.port}/pro/?token=stusds', flush=True)
         print('Collecting a complete snapshot; cached data appears as soon as it is ready.', flush=True)
         while not stop.wait(0.25):
-            if any(child.poll() is not None for child in children):
-                print('A viewer process stopped; shutting down.', file=sys.stderr)
+            if any(child.poll() is not None for child in core_children):
+                print('A core viewer process stopped; shutting down.', file=sys.stderr)
                 result = 1
                 break
+            now = time.monotonic()
+            if feed_child is not None and feed_child.poll() is not None:
+                print(f'price_feed exited ({feed_child.returncode}); restarting in {feed_backoff:.0f}s.', file=sys.stderr, flush=True)
+                feed_child = None
+                feed_restart_at = now + feed_backoff
+                feed_backoff = min(60.0, feed_backoff * 2)
+            elif feed_child is None and now >= feed_restart_at:
+                feed_child = subprocess.Popen(feed_command, cwd=APP)
+            elif feed_child is not None and feed_restart_at and now - feed_restart_at > 60.0:
+                feed_backoff = 2.0
+                feed_restart_at = 0.0
     finally:
+        children = list(core_children) + ([feed_child] if feed_child is not None else [])
         stop_children(children)
     return result
 

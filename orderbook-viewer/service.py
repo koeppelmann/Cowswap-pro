@@ -1,5 +1,5 @@
 """Background refresh workers (one per network); HTTP readers see only sanitized cache."""
-import argparse,hashlib,json,os,signal,threading,uuid
+import argparse,hashlib,json,os,re,signal,threading,uuid
 from pathlib import Path
 from build import build_snapshot
 from cache import SnapshotCache
@@ -27,13 +27,23 @@ def install_assets(public):
     public.mkdir(parents=True,exist_ok=True)
     assets=Path(__file__).parent/'assets'
     html=(assets/'index.html').read_text()
+    active=set()
     for name in ASSETS:
         raw=(assets/name).read_bytes();p=Path(name)
         target=p.stem+'.'+hashlib.sha256(raw).hexdigest()[:12]+p.suffix
+        active.add(target)
         destination=public/target
         if not destination.exists():_atomic(destination,raw)
         html=html.replace(name,target)
     _atomic(public/'index.html',html.encode())
+    # Prune superseded hashed bundles so deploys don't leak stale JS/CSS forever.
+    for name in ASSETS:
+        p=Path(name)
+        pattern=re.compile(r'^'+re.escape(p.stem)+r'\.[0-9a-f]{12}'+re.escape(p.suffix)+r'$')
+        for existing in public.iterdir():
+            if existing.is_file() and pattern.match(existing.name) and existing.name not in active:
+                try:existing.unlink()
+                except OSError:pass
 
 
 class Collectors:
