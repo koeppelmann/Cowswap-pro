@@ -590,7 +590,9 @@ def _ingest_logs(logs, new_trades, seen, by_uid, block_ts, decode_fn=_decode_tra
             continue
         if lg.get('blockTimestamp') and t['blk'] not in block_ts:
             try:
-                block_ts[t['blk']] = int(lg['blockTimestamp'], 16) * 1000
+                ts_ms = int(lg['blockTimestamp'], 16) * 1000
+                if ts_ms > 0:
+                    block_ts[t['blk']] = ts_ms
             except Exception:
                 pass
         if t['uid'] in seen:                                  # reloaded/known -> backfill solver & blk only
@@ -958,6 +960,8 @@ def main():
                                 c_settles.append(d); c_by_uid[t['uid']] = d
                     except Exception:
                         pass
+            if not c_settles:
+                c_scan['last'] = 0; c_scan['earliest'] = 0
             chains[net] = (cfg, c_rpc, c_dir / f"{cfg['tokens'][0]['id']}-settlements.json", c_settles, c_seen, c_by_uid, c_bts, c_scan)
         if not chains:
             return
