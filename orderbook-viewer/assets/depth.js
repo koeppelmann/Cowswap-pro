@@ -5,7 +5,7 @@
   // Multichain: all book/status/refresh fetches are prefixed with the selected network
   // (books live at <network>/…); explorer/swap links use that network's chain context.
   let NET=null,networkEpoch=0,networkController=null,transitioning=false,networkManifest=[],networkSummaries={};
-  let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,settleData=null,pricePollTimer=null,pricePolling=false,livePriceRange=null,liveCommonCache=null,liveLegendVis={},liveLegendGrp={},liveZoomRAF=0,hoverActive=false,settleHoverTO=null,fillTop=5,fillColor='side',cexBandBps=0,bandOpen=false,bandHideTO=null,bandPanel=null;
+  let viewMode='depth',priceRange='1h',priceData=null,histData=null,histAt=0,settleData=null,pricePollTimer=null,pricePolling=false,livePriceRange=null,liveCommonCache=null,liveLegendVis={},liveLegendGrp={},liveZoomRAF=0,hoverActive=false,settleHoverTO=null,fillTop=5,fillColor='side',cexBandBps=0,bandOpen=false,bandPinned=false,bandHideTO=null,bandPanel=null;
   const escHtml=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
   const escSel=s=>(typeof CSS!=='undefined'&&CSS.escape)?CSS.escape(s):String(s).replace(/["\\]/g,'\\$&');
   const FALLBACK_NET={key:'mainnet',label:'Ethereum',slug:'mainnet',chain_id:1,cow_explorer:'',token_explorer:'https://etherscan.io'};
@@ -18,6 +18,7 @@
   const orderExplorer=uid=>'https://explorer.cow.fi/'+(NET&&NET.cow_explorer?NET.cow_explorer+'/':'')+'orders/'+uid;
   const axisLabel = (value, base) => {if(value===0)return base?'0':'$0';const label=value>=1000?compact(value):String(Number(value.toPrecision(6)));return (base?'':'$')+label;};
   function volumeTicks(rawMax,compressed,unit,base){rawMax=Math.max(rawMax,unit);const values=[0];if(compressed){const start=Math.ceil(Math.log10(unit));for(let p=start;p<=Math.ceil(Math.log10(rawMax));p++){const v=10**p;if(v<=rawMax*1.08)values.push(v);}}else{const scale=10**Math.floor(Math.log10(rawMax/5));const ratio=rawMax/5/scale;const step=(ratio<=1?1:ratio<=2?2:ratio<=5?5:10)*scale;for(let v=step;v<=rawMax*1.08;v+=step)values.push(v);}return {tickvals:values.map(v=>compressed?Math.log10(1+v/unit):v),ticktext:values.map(v=>axisLabel(v,base))};}
+  function visibleDepthRaw(traces,range,priceKey='x'){let max=0;const lo=range?Math.min(...range):-Infinity,hi=range?Math.max(...range):Infinity;for(const t of traces){if(!t.customdata||(t.meta&&(t.meta.settle||t.meta.cexBand)))continue;if(t.visible==='legendonly'||t.visible===false)continue;const c=t[priceKey];if(!c||!c.length)continue;for(let i=0;i<c.length;i++){const x=Number(c[i]);if(x>=lo&&x<=hi)max=Math.max(max,Number(t.customdata[i][7])||0);if(i>0){const prev=Number(c[i-1]);if(Math.min(x,prev)<=hi&&Math.max(x,prev)>=lo)max=Math.max(max,Number(t.customdata[i][7])||0,Number(t.customdata[i-1][7])||0);}}}return max;}
   function visibleDepthMax(traces,range,unit,priceKey){priceKey=priceKey||'x';let max=unit;const lo=range?Math.min(...range):-Infinity,hi=range?Math.max(...range):Infinity;for(const t of traces){if(!t.customdata||(t.meta&&(t.meta.settle||t.meta.cexBand)))continue;const c=t[priceKey];for(let i=0;i<c.length;i++){const x=Number(c[i]);if(x>=lo&&x<=hi)max=Math.max(max,Number(t.customdata[i][7]));if(i>0){const prev=Number(c[i-1]);if(Math.min(x,prev)<=hi&&Math.max(x,prev)>=lo)max=Math.max(max,Number(t.customdata[i][7]),Number(t.customdata[i-1][7]));}}}return max;}
   const short = s => s ? s.slice(0,6)+'…'+s.slice(-4) : '—';
   const compact = value => Number(value).toLocaleString('en-US',{notation:'compact',maximumFractionDigits:2});
@@ -83,7 +84,7 @@
   }
   function updateURL(){const url=new URL(location.href);url.search='';if(NET)url.searchParams.set('chain',NET.key);url.searchParams.set('token',pair().id);if($('market').value!=='all')url.searchParams.set('quote',data.metadata[$('market').value].symbol);if(viewMode!=='depth'&&livePair()){url.searchParams.set('view',viewMode);if(priceRange&&priceRange!=='1h')url.searchParams.set('history',priceRange);}history.replaceState(null,'',url);}
   function selectPair({skipRender=false}={}){renderTokenPicker();userViewport=null;livePriceRange=null;liveCommonCache=null;const p=pair();renderConversions();$('window').value='quotes';$('depth').querySelector('[value=base]').textContent=p.base_symbol;$('reference').textContent=p.reference_available===false?'—':money(p.reference_usdc_equivalent);$('reference').title=p.reference_available===false?'Reference unavailable in latest auction':p.reference_usdc_equivalent+' USDC-equivalent per '+p.base_symbol;resetSelection();markets();if(p.default_quote&&[...$('market').options].some(o=>o.value===p.default_quote))$('market').value=p.default_quote;updateViewToggle();if(!skipRender){render();updateURL();}}
-  function updateViewToggle(){const el=$('viewModeFilter');if(!el)return;const canLive=livePair();el.hidden=!canLive;const liveCtl=!canLive||viewMode==='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=liveCtl;if($('fillFilter'))$('fillFilter').hidden=liveCtl;if($('fillColorFilter'))$('fillColorFilter').hidden=liveCtl;if(liveCtl&&bandPanel){bandPanel.hidden=true;bandOpen=false;}if(!canLive&&viewMode!=='depth'){viewMode='depth';$('viewMode').value='depth';stopPricePoll();}else if(canLive&&viewMode!=='depth'){startPricePoll();}}
+  function updateViewToggle(){const el=$('viewModeFilter');if(!el)return;const canLive=livePair();el.hidden=!canLive;if(!canLive&&viewMode!=='depth'){viewMode='depth';$('viewMode').value='depth';stopPricePoll();}else if(canLive&&viewMode!=='depth'){startPricePoll();}const isLive=canLive&&viewMode!=='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=!isLive;if($('fillFilter'))$('fillFilter').hidden=!isLive;if($('fillColorFilter'))$('fillColorFilter').hidden=!isLive;updateLiveChrome(isLive);}
   function renderConversions(){const entries=pair().conversions||[];$('conversionPanel').hidden=!entries.length;$('conversions').replaceChildren();for(const c of entries){const tr=cells($('conversions'),[c.symbol,fmt(c.eth_per_token,10),c.source?'Reference ⓘ':'—']);tr.title=c.source||'';tr.children[2].title=c.source||'';}}
   function resetSelection(){selectedTwap=null;$('takeOrder').hidden=false;$('detailTitle').textContent='Selected order';CowProTakeUI.clearOrder();bookView=null;selectedUid=null;$('orderDetail').hidden=true;$('orderSearch').value='';}
   function markets() {
@@ -215,17 +216,91 @@
       const cut=nowRef-(priceRange==='5m'?5:60)*60000;   // clip BOTH lines to the window using server as_of
       const fo=onc.filter(d=>d.t>=cut),fc=cex.filter(d=>d.t>=cut),lines=[];
       if(fo.length)lines.push({t:fo.map(d=>d.t),p:fo.map(d=>d.p),color:'#8bb5f0',name:'Uniswap mid',step:true});
-      if(fc.length)lines.push({t:fc.map(d=>d.t),p:fc.map(d=>d.p),color:'#e8c46a',name:'CEX median',step:false});
+      if(fc.length)lines.push({t:fc.map(d=>d.t),p:fc.map(d=>d.p),color:'#f2cf72',name:'CEX median',step:false});
       return lines;
     }
     const key={'24h':'d1','7d':'d7','30d':'d30'}[priceRange];
     const h=(histData&&histData[key])||[];
-    return h.length?[{t:h.map(d=>d[0]),p:h.map(d=>d[1]),color:'#e8c46a',name:'ETH/USD',step:false}]:[];
+    return h.length?[{t:h.map(d=>d[0]),p:h.map(d=>d[1]),color:'#f2cf72',name:'ETH/USD',step:false}]:[];
+  }
+  function updateBandButton(){
+    const btn=$('bandBtn'),val=$('bandBtnVal');
+    if(!btn||!val)return;
+    val.textContent=cexBandBps?('±'+cexBandBps+' bps'):'off';
+    btn.classList?.toggle('is-active',cexBandBps>0);
+    btn.setAttribute?.('aria-expanded',String(Boolean(bandPanel&&!bandPanel.hidden)));
+  }
+  function hideBandPanel(){
+    clearTimeout(bandHideTO);
+    if(bandPanel)bandPanel.hidden=true;
+    bandOpen=false;bandPinned=false;
+    updateBandButton();
+  }
+  function updateLiveChrome(isLive){
+    const title=$('chartTitle');if(title)title.textContent=isLive?'Live price & depth':'Market depth';
+    const ammInput=$('amm');
+    if(ammInput){
+      ammInput.disabled=isLive;
+      const lbl=ammInput.closest?.('.amm-toggle');
+      if(lbl){
+        lbl.classList?.toggle('amm-live-readonly',isLive);
+        lbl.title=isLive
+          ?'AMM overlay lines are shown in Depth view; live view plots Uniswap mid over time instead.'
+          :'Show the selected on-chain pool spot price and fee-adjusted marginal bid/ask. These markers add no liquidity to the limit-order book.';
+      }
+    }
+    const strip=$('liveKeyStrip');if(strip)strip.hidden=!isLive;
+    const btn=$('bandBtn');if(btn)btn.hidden=!isLive;
+    if(!isLive)hideBandPanel();else updateBandButton();
+    const hint=$('chartHint');
+    if(hint&&hint.replaceChildren&&typeof document!=='undefined'&&document.createElement){
+      const sep=()=>{const s=document.createElement('span');s.className='sep';s.textContent='·';return s;};
+      hint.replaceChildren(
+        document.createTextNode('Drag to zoom '),sep(),
+        document.createTextNode(' Double-click to reset '),sep(),
+        document.createTextNode(isLive?' Click a fill ↗ CoW Explorer':' Click a point for order details')
+      );
+    }
+  }
+  function updateLiveFillStrip(horizontal,shownCount,totalCount,inBandShown,inBandTotal){
+    const keyEl=$('liveFillKey'),statsEl=$('liveFillStats');
+    if(keyEl&&keyEl.replaceChildren&&typeof document!=='undefined'&&document.createElement){
+      const item=(glyph,label)=>{const s=document.createElement('span'),i=document.createElement('i');i.textContent=glyph;s.append(i,document.createTextNode(label));return s;};
+      keyEl.replaceChildren(
+        item('●','Limit (size = vol)'),
+        item(horizontal?'─':'│','Exec'),
+        item(horizontal?'│':'─','Price improvement')
+      );
+    }
+    if(statsEl&&statsEl.replaceChildren&&typeof document!=='undefined'&&document.createElement){
+      if(!totalCount){
+        statsEl.textContent='No fills in window';
+        statsEl.title='';
+      }else{
+        const baseTxt=shownCount<totalCount?(shownCount+' of '+totalCount+' fills'):(totalCount+(totalCount===1?' fill':' fills'));
+        if(cexBandBps>0){
+          const bSpan=document.createElement('span');bSpan.className='band-stat';
+          bSpan.textContent=inBandShown+' in ±'+cexBandBps+' bps';
+          statsEl.replaceChildren(document.createTextNode(baseTxt+' · '),bSpan);
+          statsEl.title=inBandTotal+' of '+totalCount+' total fills in window executed within ±'+cexBandBps+' bps of CEX median';
+        }else{
+          statsEl.textContent=baseTxt;
+          statsEl.title=shownCount+' largest fills plotted (of '+totalCount+' total in window)';
+        }
+      }
+    }
   }
   function renderLive({reuseCommon=false}={}){
+    updateLiveChrome(true);
     const horizontal=viewMode==='htime';
     const C=(reuseCommon&&liveCommonCache)?liveCommonCache:(liveCommonCache=renderCommon());
     const lines=priceSeriesLines();
+    // Capture current legend visibility before sizing depth/annotations so hidden traces stay hidden.
+    const cur=$('chart').data;
+    if(cur)for(const t of cur){
+      if(t.name&&t.visible!==undefined)liveLegendVis[t.name]=t.visible;
+      if(t.legendgroup&&t.name&&t.visible!==undefined)liveLegendGrp[t.legendgroup]=t.visible;
+    }
     // Shared price axis = user's zoomed window (preserving off-center zooms/pans), or
     // auto-centered symmetrically around Uniswap mid covering the depth window and history.
     let priceRng;
@@ -254,7 +329,13 @@
       priceRng=[Math.max(0,center-half),center+half];
     }
     const times=lines.flatMap(l=>l.t),tmin=times.length?Math.min(...times):null,tmax=times.length?Math.max(...times):null;
-    const rawMax=visibleDepthMax(C.traces,priceRng,C.logFloor);
+    const visDepthTraces=C.traces.filter(t=>{
+      const vis=(t.legendgroup&&t.legendgroup in liveLegendGrp)?liveLegendGrp[t.legendgroup]:(t.name&&t.name in liveLegendVis?liveLegendVis[t.name]:t.visible);
+      return vis!=='legendonly'&&vis!==false;
+    });
+    const rawDepth=visibleDepthRaw(visDepthTraces,priceRng,'x');
+    const hasVisibleDepth=rawDepth>0;
+    const rawMax=Math.max(rawDepth,C.logFloor);
     const upper=((C.log?Math.log10(1+rawMax/C.logFloor):rawMax)*1.08)||1;
     const ticks=volumeTicks(rawMax,C.log,C.logFloor,C.base);
     // Reference marker only (AMM lines intentionally omitted here — the live price lines carry the mid).
@@ -279,8 +360,8 @@
         const k=cexBandBps/1e4,up=cexLine.p.map(p=>p*(1+k)),dn=cexLine.p.map(p=>p*(1-k));
         const tPoly=[...cexLine.t,...cexLine.t.slice().reverse()],pPoly=[...up,...dn.slice().reverse()];
         bandTr.push({
-          type:'scatter',mode:'lines',fill:'toself',fillcolor:'rgba(232,196,106,0.22)',
-          line:{color:'rgba(232,196,106,0.65)',width:1,dash:'dot'},
+          type:'scatter',mode:'lines',fill:'toself',fillcolor:'rgba(232,196,106,0.13)',
+          line:{color:'rgba(232,196,106,0.34)',width:0.75},
           x:horizontal?tPoly:pPoly,y:horizontal?pPoly:tPoly,
           xaxis:'x',yaxis:'y',hoverinfo:'skip',showlegend:false,
           meta:{cexBand:true,bandFor:cexLine.name}
@@ -289,14 +370,16 @@
     }
     // Each price line is its own independent legend entry (no legendgroup -> click toggles one line).
     const price=lines.map(l=>horizontal
-      ?{type:'scatter',mode:'lines',x:l.t,y:l.p,xaxis:'x',yaxis:'y',line:{color:l.color,width:1.6,shape:l.step?'hv':'linear'},name:l.name,hovertemplate:l.name+' $%{y:,.2f}<br>%{x|%b %d, %H:%M:%S}<extra></extra>'}
-      :{type:'scatter',mode:'lines',x:l.p,y:l.t,xaxis:'x',yaxis:'y',line:{color:l.color,width:1.6,shape:l.step?'vh':'linear'},name:l.name,hovertemplate:l.name+' $%{x:,.2f}<br>%{y|%b %d, %H:%M:%S}<extra></extra>'});
+      ?{type:'scatter',mode:'lines',x:l.t,y:l.p,xaxis:'x',yaxis:'y',line:{color:l.color,width:l.name==='Uniswap mid'?1.5:1.8,shape:l.step?'hv':'linear'},name:l.name,hovertemplate:l.name+' $%{y:,.2f}<br>%{x|%b %d, %H:%M:%S}<extra></extra>'}
+      :{type:'scatter',mode:'lines',x:l.p,y:l.t,xaxis:'x',yaxis:'y',line:{color:l.color,width:l.name==='Uniswap mid'?1.5:1.8,shape:l.step?'vh':'linear'},name:l.name,hovertemplate:l.name+' $%{x:,.2f}<br>%{y|%b %d, %H:%M:%S}<extra></extra>'});
     // CoW settlements over the visible window (Design B: a tick at the execution price, a volume-sized
     // dot at the limit price, a whisker between them). Click a dot -> the order on CoW Explorer.
     const settleTr=[];
+    let shownFills=0,totalFills=0,inBandShown=0,inBandTotal=0;
     if(settleData&&Array.isArray(settleData.trades)&&tmax!=null){
       const lo=Math.min(tmin,tmax),hi=Math.max(tmin,tmax);
       const win=settleData.trades.filter(s=>s.t>=lo&&s.t<=hi&&Number.isFinite(s.exec));
+      totalFills=win.length;
       const ssize=v=>Math.max(4,Math.min(20,Math.sqrt(Math.max(v,1))/12));
       const vfmt=v=>v>=1000?'$'+(v/1000).toFixed(v>=10000?0:1)+'k':'$'+Math.round(v);
       const tfmt=t=>new Date(t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});
@@ -304,9 +387,10 @@
       const nearP=(arr,t)=>{if(!arr||!arr.length)return null;let best=arr[0],bd=Math.abs(arr[0].t-t);for(const d of arr){const dd=Math.abs(d.t-t);if(dd<bd){bd=dd;best=d;}}return best.p;};
       const cexA=(priceData&&priceData.cex)||[],oncA=(priceData&&priceData.onchain)||[];
       // CEX band: when active (1-10 bps), fills executed within ±bps of the CEX median at their
-      // time stay solid; fills (and their whiskers) outside the band strongly fade. Off (0) -> all solid.
+      // time stay solid; fills (and their whiskers) outside the band fade while remaining legible. Off (0) -> all solid.
       const inBand=s=>{if(!cexBandBps)return true;const m=nearP(cexA,s.t);if(m==null)return true;return Math.abs(s.exec-m)<=m*cexBandBps/1e4;};
-      const bandBase=s=>inBand(s)?1:0.12;
+      const bandBase=s=>inBand(s)?1:0.24;
+      for(const s of win)if(inBand(s))inBandTotal++;
       const bucket=s=>{const n=(s.solver||'').toLowerCase();return /rizz/.test(n)?'Rizzolver':/fusion/.test(n)?'Dfusion':'Other';};
       const bySolver=fillColor==='solver';
       const groups=bySolver
@@ -316,6 +400,8 @@
       for(const [key,c,fc] of groups){
         const fs=win.filter(s=>keyOf(s)===key).sort((a,b)=>b.vol-a.vol).slice(0,fillTop);   // largest N per group
         if(!fs.length)continue;
+        shownFills+=fs.length;
+        for(const s of fs)if(inBand(s))inBandShown++;
         const grp='settle·'+key,label=bySolver?key:(key==='buy'?'Buy fills':'Sell fills'),at=(price,t)=>horizontal?{x:t,y:price}:{x:price,y:t};
         const wxIn=[],wyIn=[],wxOut=[],wyOut=[];
         for(const s of fs){
@@ -325,7 +411,7 @@
           else{wxOut.push(a.x,b.x,null);wyOut.push(a.y,b.y,null);}
         }
         if(wxIn.length)settleTr.push({x:wxIn,y:wyIn,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.3},opacity:0.65,hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true,wh:true}});
-        if(wxOut.length)settleTr.push({x:wxOut,y:wyOut,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.1},opacity:0.10,hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true,wh:true}});
+        if(wxOut.length)settleTr.push({x:wxOut,y:wyOut,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.1},opacity:0.18,hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true,wh:true}});
         settleTr.push({x:fs.map(s=>at(s.exec,s.t).x),y:fs.map(s=>at(s.exec,s.t).y),xaxis:'x',yaxis:'y',mode:'markers',
           marker:{symbol:horizontal?'line-ew-open':'line-ns-open',size:12,color:c,opacity:fs.map(bandBase),line:{color:c,width:1.7}},hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true}});
         settleTr.push({x:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).x),y:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).y),
@@ -339,29 +425,90 @@
             '<br>vs Uniswap mid %{customdata[7]} · vs CEX %{customdata[8]}<br>solver %{customdata[10]}<br><span style="color:#9a9aa6">%{customdata[5]} · click ↗ Explorer</span><extra></extra>'});
       }
     }
+    updateLiveFillStrip(horizontal,shownFills,totalFills,inBandShown,inBandTotal);
     // Preserve show/hide across live re-renders and range switches. Keep it per legend-group
     // (settlement = whisker+tick+dot share a group) so toggling one legend entry hides the whole thing.
-    const allTraces=[...depth,...bandTr,...price,...settleTr],cur=$('chart').data;
-    if(cur)for(const t of cur){
-      if(t.name&&t.visible!==undefined)liveLegendVis[t.name]=t.visible;
-      if(t.legendgroup&&t.name&&t.visible!==undefined)liveLegendGrp[t.legendgroup]=t.visible;
-    }
+    const allTraces=[...depth,...bandTr,...price,...settleTr];
     for(const t of allTraces){
       if(t.meta?.cexBand&&t.meta.bandFor in liveLegendVis&&liveLegendVis[t.meta.bandFor]!==undefined)t.visible=liveLegendVis[t.meta.bandFor];
       else if(t.legendgroup&&t.legendgroup in liveLegendGrp&&liveLegendGrp[t.legendgroup]!==undefined)t.visible=liveLegendGrp[t.legendgroup];
       else if(t.name&&t.name in liveLegendVis&&liveLegendVis[t.name]!==undefined)t.visible=liveLegendVis[t.name];
     }
-    const mobile=window.innerWidth<600,grid='#202027';
-    const priceAx={title:{text:'Price · $ / '+symbol(),font:{size:11}},tickprefix:'$',tickformat:C.ref<0.001?'.3g':C.ref<10?',.4f':',.0f',showgrid:false,zeroline:false,range:priceRng,autorange:false};
+    // Live-only annotations: labeled CoW reference, "now" price badge(s), and off-screen best quote callouts.
+    const annotations=[],pLo=priceRng[0],pHi=priceRng[1],pSpan=Math.max(pHi-pLo,1e-9);
+    const centerRef=liveCenter(C.ref)||C.ref;
+    const pctDist=p=>{if(!centerRef)return '';const d=(p-centerRef)/centerRef*100;return ' ('+(d>=0?'+':'')+d.toFixed(1)+'%)';};
+    const isLineVis=l=>l&&l.p.length&&liveLegendVis[l.name]!=='legendonly'&&liveLegendVis[l.name]!==false;
+    const cexVis=lines.find(l=>(l.name==='CEX median'||l.name==='ETH/USD')&&isLineVis(l));
+    const uniVis=lines.find(l=>l.name==='Uniswap mid'&&isLineVis(l));
+    const cexNow=cexVis?cexVis.p[cexVis.p.length-1]:null;
+    const uniNow=uniVis?uniVis.p[uniVis.p.length-1]:null;
+    const shownNowPrices=[];
+    if(C.hasReference&&C.ref>=pLo&&C.ref<=pHi){
+      if(horizontal){
+        annotations.push({name:'live-ref',xref:'paper',yref:'y',x:0.005,y:C.ref,xanchor:'left',yanchor:'bottom',yshift:2,text:'CoW ref '+money(C.ref),showarrow:false,font:{color:'#9fb0cb',size:10},bgcolor:'rgba(16,16,18,0.82)',borderpad:2});
+      }else{
+        const refFrac=(C.ref-pLo)/pSpan;
+        annotations.push({name:'live-ref',xref:'x',yref:'paper',x:C.ref,y:(refFrac<0.24||refFrac>0.76)?0.91:0.99,xanchor:'center',yanchor:'top',text:'Ref '+money(C.ref),showarrow:false,font:{color:'#9fb0cb',size:10},bgcolor:'rgba(16,16,18,0.82)',borderpad:2});
+      }
+    }
+    if(cexNow!=null&&cexNow>=pLo&&cexNow<=pHi){
+      shownNowPrices.push(cexNow);
+      const label=(cexVis.name==='CEX median'?'CEX ':'')+money(cexNow);
+      annotations.push(horizontal
+        ?{name:'live-now-cex',xref:'paper',yref:'y',x:0.996,y:cexNow,xanchor:'right',yanchor:'middle',text:label,showarrow:false,font:{color:'#f6de96',size:10},bgcolor:'rgba(38,32,18,0.92)',bordercolor:'rgba(242,207,114,0.55)',borderwidth:1,borderpad:3}
+        :{name:'live-now-cex',xref:'x',yref:'paper',x:cexNow,y:0.008,xanchor:'center',yanchor:'bottom',text:label,showarrow:false,font:{color:'#f6de96',size:10},bgcolor:'rgba(38,32,18,0.92)',bordercolor:'rgba(242,207,114,0.55)',borderwidth:1,borderpad:3});
+    }
+    if(uniNow!=null&&uniNow>=pLo&&uniNow<=pHi&&(cexNow==null||Math.abs(uniNow-cexNow)/pSpan>(horizontal?0.065:0.14))){
+      shownNowPrices.push(uniNow);
+      const label='Uni '+money(uniNow);
+      annotations.push(horizontal
+        ?{name:'live-now-uni',xref:'paper',yref:'y',x:0.996,y:uniNow,xanchor:'right',yanchor:'middle',text:label,showarrow:false,font:{color:'#b8d2fa',size:10},bgcolor:'rgba(20,28,42,0.92)',bordercolor:'rgba(139,181,240,0.55)',borderwidth:1,borderpad:3}
+        :{name:'live-now-uni',xref:'x',yref:'paper',x:uniNow,y:0.008,xanchor:'center',yanchor:'bottom',text:label,showarrow:false,font:{color:'#b8d2fa',size:10},bgcolor:'rgba(20,28,42,0.92)',bordercolor:'rgba(139,181,240,0.55)',borderwidth:1,borderpad:3});
+    }
+    let offTop=0,offBot=0,offLeft=0,offRight=0;
+    const nowNearTop=shownNowPrices.some(p=>(p-pLo)/pSpan>0.89),nowNearBot=shownNowPrices.some(p=>(p-pLo)/pSpan<0.11);
+    const addOffscreenQuote=(side,p)=>{
+      if(p==null||!Number.isFinite(p)||(p>=pLo&&p<=pHi))return;
+      const above=p>pHi,baseLabel=(side==='ask'?'Best ask ':'Best bid ')+money(p)+pctDist(p);
+      const style=side==='ask'
+        ?{font:{color:'#e8ada8',size:10},bgcolor:'rgba(32,22,23,0.92)',bordercolor:'rgba(220,154,148,0.48)',borderwidth:1,borderpad:3}
+        :{font:{color:'#92dbb9',size:10},bgcolor:'rgba(19,30,26,0.92)',bordercolor:'rgba(119,201,166,0.48)',borderwidth:1,borderpad:3};
+      if(horizontal){
+        if(above){
+          annotations.push({name:'live-offscreen-'+side,xref:'paper',yref:'paper',x:nowNearTop?0.84:0.996,y:offTop?0.925:0.99,xanchor:'right',yanchor:'top',text:'↑ '+baseLabel,showarrow:false,...style});
+          offTop++;
+        }else{
+          annotations.push({name:'live-offscreen-'+side,xref:'paper',yref:'paper',x:nowNearBot?0.84:0.996,y:offBot?0.075:0.01,xanchor:'right',yanchor:'bottom',text:'↓ '+baseLabel,showarrow:false,...style});
+          offBot++;
+        }
+      }else{
+        if(!above){
+          annotations.push({name:'live-offscreen-'+side,xref:'paper',yref:'paper',x:0.006,y:offLeft?0.915:0.988,xanchor:'left',yanchor:'top',text:'← '+baseLabel,showarrow:false,...style});
+          offLeft++;
+        }else{
+          annotations.push({name:'live-offscreen-'+side,xref:'paper',yref:'paper',x:0.994,y:offRight?0.915:0.988,xanchor:'right',yanchor:'top',text:baseLabel+' →',showarrow:false,...style});
+          offRight++;
+        }
+      }
+    };
+    addOffscreenQuote('ask',C.ask);
+    addOffscreenQuote('bid',C.bid);
+    const mobile=window.innerWidth<600,grid='#1c1c23';
+    const priceAx={title:{text:'Price · $ / '+symbol(),font:{size:11}},tickprefix:'$',tickformat:C.ref<0.001?'.3g':C.ref<10?',.4f':',.0f',showgrid:true,gridcolor:grid,zeroline:false,range:priceRng,autorange:false};
     const timeAx={type:'date',gridcolor:grid,zeroline:false,fixedrange:true};
-    const volAx={tickmode:'array',tickvals:ticks.tickvals,ticktext:ticks.ticktext,autorange:false,rangemode:'tozero',showgrid:false,zeroline:false,fixedrange:true,title:{text:C.base?'Depth · '+symbol():'Depth · $',font:{size:10}}};
+    const volAx=hasVisibleDepth
+      ?{tickmode:'array',tickvals:ticks.tickvals,ticktext:ticks.ticktext,autorange:false,rangemode:'tozero',showgrid:false,zeroline:false,fixedrange:true,title:{text:C.base?'Depth · '+symbol():'Depth · $',font:{size:10},standoff:4}}
+      :{showticklabels:false,ticks:'',autorange:false,rangemode:'tozero',showgrid:false,zeroline:false,fixedrange:true,title:{text:''}};
     // Pin the time axis to the data so "now" sits exactly on the price axis (no autorange padding):
     // horizontal -> now at the right edge [tmin,tmax]; vertical -> now at the bottom edge [tmax,tmin].
     const tOk=tmax!=null&&tmax>tmin,tRangeH=tOk?{range:[tmin,tmax],autorange:false}:{},tRangeV=tOk?{range:[tmax,tmin],autorange:false}:{autorange:'reversed'};
     const layout=horizontal
       ?{yaxis:{...priceAx,domain:[0,1],anchor:'x'},xaxis:{...timeAx,...tRangeH,domain:[0,1],anchor:'y',title:{text:'time →',font:{size:11}}},xaxis2:{...volAx,domain:[0,1],anchor:'y',overlaying:'x',side:'top',range:[upper,0]}}
       :{xaxis:{...priceAx,domain:[0,1],anchor:'y'},yaxis:{...timeAx,...tRangeV,domain:[0,1],anchor:'x',title:{text:'time · now ↓',font:{size:11}}},yaxis2:{...volAx,domain:[0,1],anchor:'x',overlaying:'y',side:'right',range:[0,upper]}};
-    const plotted=Plotly.react('chart',allTraces,{paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:chartHeight(),margin:{l:mobile?55:70,r:horizontal?22:(mobile?44:56),t:horizontal?52:38,b:48},legend:{orientation:'h',x:0,y:horizontal?1.14:1.08,font:{size:11},tracegroupgap:12,itemclick:'toggle',itemdoubleclick:'toggleothers'},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11},namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-eth-live'}});
+    const ch=chartHeight(),topM=horizontal?(hasVisibleDepth?68:40):40,botM=48,plotH=Math.max(180,ch-topM-botM);
+    const legendY=1+(horizontal&&hasVisibleDepth?42:10)/plotH;
+    const plotted=Plotly.react('chart',allTraces,{paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:ch,margin:{l:mobile?55:72,r:horizontal?22:(mobile?44:56),t:topM,b:botM},legend:{orientation:'h',x:0,y:legendY,yanchor:'bottom',font:{size:11},tracegroupgap:12,itemclick:'toggle',itemdoubleclick:'toggleothers'},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11},namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,annotations,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-eth-live'}});
     updateVisibleCount(priceRng);
     Promise.resolve(plotted).then(()=>{bindChartHandlers($('chart'));wireCexBandLegend($('chart'));});
   }
@@ -369,17 +516,27 @@
     if(typeof document==='undefined')return null;
     return document.fullscreenElement||document.querySelector?.('.chart-panel')||document.body||null;
   }
+  function openBandPanelAt(anchor,pinned=false){
+    const p=ensureBandPanel();if(!p||!anchor||!anchor.getBoundingClientRect)return;
+    clearTimeout(bandHideTO);bandOpen=true;if(pinned)bandPinned=true;
+    p.hidden=false;
+    const r=anchor.getBoundingClientRect();
+    const w=p.offsetWidth||230,vw=window.innerWidth||1200;
+    p.style.left=Math.max(8,Math.min(r.left,vw-w-8))+'px';
+    p.style.top=(r.bottom+6)+'px';
+    updateBandButton();
+  }
   function ensureBandPanel(){
     if(typeof document==='undefined'||!document.createElement)return null;
     const host=bandHost();if(!host||!host.appendChild)return null;
     if(!bandPanel){
       const p=document.createElement('div');p.className='cex-band';p.hidden=true;
-      const val=document.createElement('b');val.id='cexBandVal';val.textContent=cexBandBps||'off';
+      const val=document.createElement('b');val.id='cexBandVal';val.textContent=cexBandBps?('±'+cexBandBps+' bps'):'off';
       const inp=document.createElement('input');inp.type='range';inp.id='cexBandRange';inp.min='0';inp.max='10';inp.step='1';inp.value=String(cexBandBps);inp.setAttribute('aria-label','CEX price band in bps');
-      p.append(document.createTextNode('CEX band ±'),val,document.createTextNode(' bps'),inp);
+      p.append(document.createTextNode('CEX band '),val,inp);
       p.addEventListener('mouseenter',()=>{clearTimeout(bandHideTO);bandOpen=true;});
-      p.addEventListener('mouseleave',()=>{clearTimeout(bandHideTO);bandHideTO=setTimeout(()=>{p.hidden=true;bandOpen=false;},260);});
-      inp.addEventListener('input',e=>{cexBandBps=+e.target.value;val.textContent=cexBandBps||'off';clearTimeout(bandHideTO);bandOpen=true;if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});
+      p.addEventListener('mouseleave',()=>{if(bandPinned)return;clearTimeout(bandHideTO);bandHideTO=setTimeout(()=>{hideBandPanel();},260);});
+      inp.addEventListener('input',e=>{cexBandBps=+e.target.value;val.textContent=cexBandBps?('±'+cexBandBps+' bps'):'off';clearTimeout(bandHideTO);bandOpen=true;updateBandButton();if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});
       bandPanel=p;
     }
     // Always keep the popover mounted inside the active fullscreen element (or .chart-panel)
@@ -394,8 +551,8 @@
     const p=ensureBandPanel();if(!p)return;let target=null;
     chart.querySelectorAll('.legend .traces').forEach(n=>{const txt=n.querySelector('.legendtext');if(txt&&txt.textContent.trim()==='CEX median')target=n;});
     if(!target||target._cexWired)return;target._cexWired=true;target.style.cursor='ns-resize';
-    target.addEventListener('mouseenter',()=>{clearTimeout(bandHideTO);bandOpen=true;ensureBandPanel();const r=target.getBoundingClientRect();p.hidden=false;p.style.left=Math.max(8,Math.min(r.left,window.innerWidth-p.offsetWidth-8))+'px';p.style.top=(r.bottom+6)+'px';});
-    target.addEventListener('mouseleave',()=>{clearTimeout(bandHideTO);bandHideTO=setTimeout(()=>{p.hidden=true;bandOpen=false;},260);});
+    target.addEventListener('mouseenter',()=>{if(!bandPinned)openBandPanelAt(target,false);});
+    target.addEventListener('mouseleave',()=>{if(bandPinned)return;clearTimeout(bandHideTO);bandHideTO=setTimeout(()=>{hideBandPanel();},260);});
   }
   async function pollPrice(){
     if(pricePolling||document.hidden)return;
@@ -494,6 +651,7 @@
   function render({preserveViewport=false}={}) {
     liveCommonCache=null;
     if(viewMode!=='depth'&&livePair()){renderLive();return;}
+    updateLiveChrome(false);
     const previous=preserveViewport?$('chart').layout:null;
     const viewport=previous?{x:previous.xaxis.range?.slice(),y:previous.yaxis.range?.slice(),tickvals:previous.yaxis.tickvals?.slice(),ticktext:previous.yaxis.ticktext?.slice()}:null;
     const C=renderCommon();
@@ -531,6 +689,7 @@
       if(idx.length)Plotly.restyle(chart,{'marker.opacity':mop,opacity:op},idx);});
     chart.on('plotly_unhover',()=>{if(!hoverActive)return;clearTimeout(settleHoverTO);
       settleHoverTO=setTimeout(()=>{hoverActive=false;if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});},90);});   // re-render restores base opacity incl. CEX band
+    chart.on('plotly_restyle',ev=>{if(ev&&ev[0]&&'visible' in ev[0]&&!hoverActive&&viewMode!=='depth'&&livePair())requestAnimationFrame(()=>renderLive({reuseCommon:true}));});
     chart.on('plotly_relayout',event=>{
       if(yClamp)return;
       if(viewMode!=='depth'){handleLiveZoom(chart,event);return;}
@@ -733,13 +892,15 @@
     document.querySelector('main').addEventListener('click',event=>{if(transitioning&&event.target!==sel){event.preventDefault();event.stopImmediatePropagation();}},true);
     $('pair').title='Funded order count and buy/sell volume (USDC-equivalent) for each asset’s default quote view. Buy/Sell include remaining scheduled TWAP flow on their side; the TWAPs column is the separate schedule count.';
     $('pair').addEventListener('change',selectPair);bindTokenPicker();
-    if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;livePriceRange=null;const liveCtl=viewMode==='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=liveCtl;if($('fillFilter'))$('fillFilter').hidden=liveCtl;if($('fillColorFilter'))$('fillColorFilter').hidden=liveCtl;if(liveCtl&&bandPanel){bandPanel.hidden=true;bandOpen=false;}if(viewMode==='depth')stopPricePoll();else startPricePoll();render();updateURL();});
+    if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;livePriceRange=null;const isLive=viewMode!=='depth'&&livePair();if($('priceRangeFilter'))$('priceRangeFilter').hidden=!isLive;if($('fillFilter'))$('fillFilter').hidden=!isLive;if($('fillColorFilter'))$('fillColorFilter').hidden=!isLive;updateLiveChrome(isLive);if(!isLive)stopPricePoll();else startPricePoll();render();updateURL();});
+    if($('bandBtn'))$('bandBtn').addEventListener('click',e=>{e.stopPropagation();if(bandPanel&&!bandPanel.hidden&&bandPinned)hideBandPanel();else openBandPanelAt($('bandBtn'),true);});
+    document.addEventListener('pointerdown',e=>{if(bandPanel&&!bandPanel.hidden&&!bandPanel.contains(e.target)&&e.target!==$('bandBtn')&&!$('bandBtn')?.contains(e.target))hideBandPanel();});
     if($('fillColor'))$('fillColor').addEventListener('change',()=>{fillColor=$('fillColor').value;if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});
     if($('fillTop')){let fillRAF;$('fillTop').addEventListener('input',()=>{fillTop=+$('fillTop').value;if($('fillTopVal'))$('fillTopVal').textContent=fillTop;cancelAnimationFrame(fillRAF);fillRAF=requestAnimationFrame(()=>{if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});});}
     if($('priceRange'))$('priceRange').addEventListener('change',()=>{priceRange=$('priceRange').value;livePriceRange=null;if(viewMode!=='depth')pollPrice();updateURL();});
     if($('fullscreen'))$('fullscreen').addEventListener('click',toggleFullscreen);
     document.addEventListener('fullscreenchange',()=>fsApply(document.fullscreenElement===document.querySelector('.chart-panel')));
-    document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!document.fullscreenElement&&document.querySelector('.chart-panel.fullscreen'))fsApply(false);});
+    document.addEventListener('keydown',e=>{if(e.key==='Escape'){if(bandPanel&&!bandPanel.hidden)hideBandPanel();else if(!document.fullscreenElement&&document.querySelector('.chart-panel.fullscreen'))fsApply(false);}});
     let fsRT;window.addEventListener('resize',()=>{if(document.querySelector('.chart-panel.fullscreen')){clearTimeout(fsRT);fsRT=setTimeout(()=>{if($('chart').data)render();},130);}});
     $('market').addEventListener('change',()=>{livePriceRange=null;resetSelection();render();updateURL();});
     $('showUnfunded').addEventListener('change',()=>{bookView=null;highlightOrder(null);renderTable();});
