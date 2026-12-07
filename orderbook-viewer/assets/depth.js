@@ -84,7 +84,7 @@
   }
   function updateURL(){const url=new URL(location.href);url.search='';if(NET)url.searchParams.set('chain',NET.key);url.searchParams.set('token',pair().id);if($('market').value!=='all')url.searchParams.set('quote',data.metadata[$('market').value].symbol);if(viewMode!=='depth'&&livePair()){url.searchParams.set('view',viewMode);if(priceRange&&priceRange!=='1h')url.searchParams.set('history',priceRange);}history.replaceState(null,'',url);}
   function selectPair({skipRender=false}={}){renderTokenPicker();userViewport=null;livePriceRange=null;liveCommonCache=null;const p=pair();renderConversions();$('window').value='quotes';$('depth').querySelector('[value=base]').textContent=p.base_symbol;$('reference').textContent=p.reference_available===false?'—':money(p.reference_usdc_equivalent);$('reference').title=p.reference_available===false?'Reference unavailable in latest auction':p.reference_usdc_equivalent+' USDC-equivalent per '+p.base_symbol;resetSelection();markets();if(p.default_quote&&[...$('market').options].some(o=>o.value===p.default_quote))$('market').value=p.default_quote;updateViewToggle();if(!skipRender){render();updateURL();}}
-  function updateViewToggle(){const el=$('viewModeFilter');if(!el)return;const canLive=livePair();el.hidden=!canLive;if(!canLive&&viewMode!=='depth'){viewMode='depth';$('viewMode').value='depth';stopPricePoll();}else if(canLive&&viewMode!=='depth'){startPricePoll();}const isLive=canLive&&viewMode!=='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=!isLive;if($('fillFilter'))$('fillFilter').hidden=!isLive;if($('fillColorFilter'))$('fillColorFilter').hidden=!isLive;updateLiveChrome(isLive);}
+  function updateViewToggle(){const el=$('viewModeFilter');if(!el)return;const canLive=livePair();el.hidden=!canLive;if(!canLive&&viewMode!=='depth'){viewMode='depth';$('viewMode').value='depth';stopPricePoll();}else if(canLive&&viewMode!=='depth'){startPricePoll();}const isLive=canLive&&viewMode!=='depth';if($('priceRangeFilter'))$('priceRangeFilter').hidden=!isLive;updateLiveChrome(isLive);}
   function renderConversions(){const entries=pair().conversions||[];$('conversionPanel').hidden=!entries.length;$('conversions').replaceChildren();for(const c of entries){const tr=cells($('conversions'),[c.symbol,fmt(c.eth_per_token,10),c.source?'Reference ⓘ':'—']);tr.title=c.source||'';tr.children[2].title=c.source||'';}}
   function resetSelection(){selectedTwap=null;$('takeOrder').hidden=false;$('detailTitle').textContent='Selected order';CowProTakeUI.clearOrder();bookView=null;selectedUid=null;$('orderDetail').hidden=true;$('orderSearch').value='';}
   function markets() {
@@ -103,14 +103,14 @@
   }
   function renderAmm(){
     const marker=ammMarker(),enabled=$('amm').checked,description=marker?ammDescription(marker):null;
-    $('ammPool').hidden=!marker;$('ammPrices').hidden=!marker;$('amm').closest('.amm-strip').classList.toggle('is-disabled',!enabled);
+    $('ammPool').hidden=!marker;$('ammPrices').hidden=!marker;const strip=$('amm').closest('.amm-strip');strip.classList.toggle('is-disabled',!enabled);strip.classList.toggle('has-amm',Boolean(marker));
     const fallback=Boolean(marker?.higher_ranked_discovered_pool);
     $('ammStatus').textContent=marker?description.feeLabel+' · '+(fallback?'supported fallback':'activity-ranked'):pair().amm_marker?.reason||'Pool marker unavailable';
     $('ammStatus').title=marker?(description.curve?'Curve bid/ask sample approximately $1 in each direction, including pool fees and finite-size impact; mid is geometric. Gas is excluded. ':'Pool spot price with fee-adjusted marginal bid/ask. Gas and trade-size price impact are excluded. ')+'Quote reference: '+(marker.quote_reference_source||'CoW reference')+'. Transfer taxes are excluded. '+(marker.selection_caveat||'Most active verified supported pool by surveyed 24h volume')+'. '+(marker.activity_observed_at?'Volume survey as of '+marker.activity_observed_at+'. ':'')+'Coverage may be incomplete.':'No verified on-chain pool marker is available for this snapshot.';
     if(marker){
       $('ammPool').textContent=marker.venue+' · '+description.pair;
       if(/^0x[0-9a-f]{40}$/i.test(marker.pool))$('ammPool').href=tokenExplorer(marker.pool);else if(marker.pool_kind==='v4'&&/^0x[0-9a-f]{64}$/i.test(marker.pool))$('ammPool').href='https://app.uniswap.org/explore/pools/ethereum/'+marker.pool;else $('ammPool').removeAttribute('href');
-      $('ammPool').title=marker.pool+' · block '+Number(marker.block).toLocaleString();
+      $('ammPool').title=marker.pool+' · block '+Number(marker.block).toLocaleString()+' · '+description.feeLabel;
       $('ammBid').textContent=money(marker.bid);$('ammMid').textContent=money(marker.mid);$('ammAsk').textContent=money(marker.ask);
       $('ammPrices').title='USDC-equivalent per '+symbol()+'. Bid: output when selling the asset. Ask: cost when buying it. '+(description.curve?'Approximately $1 quotes include pool fees and finite-size impact; geometric mid; no gas.':'Marginal pool fee included; gas and size impact excluded.');
     }
@@ -236,22 +236,59 @@
     bandOpen=false;bandPinned=false;
     updateBandButton();
   }
+  function ensureFillsPopover(){
+    const p=$('fillsPopover');if(!p)return null;
+    const host=bandHost();
+    if(host&&host.appendChild&&p.parentElement!==host)host.appendChild(p);
+    return p;
+  }
+  function hideFillsPopover(){
+    const p=$('fillsPopover');if(p)p.hidden=true;
+    const btn=$('fillsBtn');if(btn)btn.setAttribute?.('aria-expanded','false');
+  }
+  function openFillsPopover(){
+    const p=ensureFillsPopover(),btn=$('fillsBtn');if(!p||!btn)return;
+    hideBandPanel();
+    p.hidden=false;
+    if(btn.getBoundingClientRect){
+      const r=btn.getBoundingClientRect(),w=p.offsetWidth||260,vw=window.innerWidth||1200;
+      p.style.left=Math.max(8,Math.min(r.left,vw-w-8))+'px';
+      p.style.top=(r.bottom+6)+'px';
+    }
+    btn.setAttribute?.('aria-expanded','true');
+  }
   function updateLiveChrome(isLive){
+    const panel=typeof document!=='undefined'?document.querySelector?.('.chart-panel'):null;
+    panel?.classList?.toggle('is-live',isLive);
     const title=$('chartTitle');if(title)title.textContent=isLive?'Live price & depth':'Market depth';
     const ammInput=$('amm');
     if(ammInput){
       ammInput.disabled=isLive;
       const lbl=ammInput.closest?.('.amm-toggle');
       if(lbl){
-        lbl.classList?.toggle('amm-live-readonly',isLive);
         lbl.title=isLive
           ?'AMM overlay lines are shown in Depth view; live view plots Uniswap mid over time instead.'
           :'Show the selected on-chain pool spot price and fee-adjusted marginal bid/ask. These markers add no liquidity to the limit-order book.';
       }
     }
-    const strip=$('liveKeyStrip');if(strip)strip.hidden=!isLive;
+    const twapLbl=$('twaps')?.closest?.('.twap-toggle');
+    if(twapLbl){
+      twapLbl.title=isLive
+        ?'Scheduled TWAP flow (not funded depth). ◆ Remaining eligible volume · ━ One swap.'
+        :'Scheduled TWAP flow is drawn separately and is not added to funded limit-order depth.';
+    }
+    const volFilter=$('volumeFilter'),settingsItems=$('settingsItems'),settingsMenu=$('settingsMenu');
+    if(volFilter){
+      if(isLive&&settingsItems?.insertBefore&&volFilter.parentElement!==settingsItems){
+        settingsItems.insertBefore(volFilter,settingsItems.firstChild||null);
+      }else if(!isLive&&settingsMenu?.parentElement?.insertBefore&&volFilter.parentElement!==settingsMenu.parentElement){
+        settingsMenu.parentElement.insertBefore(volFilter,settingsMenu);
+      }
+    }
+    const fillsBtn=$('fillsBtn');if(fillsBtn)fillsBtn.hidden=!isLive;
     const btn=$('bandBtn');if(btn)btn.hidden=!isLive;
-    if(!isLive)hideBandPanel();else updateBandButton();
+    if(!isLive){hideBandPanel();hideFillsPopover();}
+    else updateBandButton();
     const hint=$('chartHint');
     if(hint&&hint.replaceChildren&&typeof document!=='undefined'&&document.createElement){
       const sep=()=>{const s=document.createElement('span');s.className='sep';s.textContent='·';return s;};
@@ -263,7 +300,16 @@
     }
   }
   function updateLiveFillStrip(horizontal,shownCount,totalCount,inBandShown,inBandTotal){
-    const keyEl=$('liveFillKey'),statsEl=$('liveFillStats');
+    const keyEl=$('liveFillKey'),statsEl=$('liveFillStats'),btnVal=$('fillsBtnVal'),btn=$('fillsBtn');
+    if(btnVal){
+      const countTxt=!totalCount?'0':(shownCount<totalCount?(shownCount+'/'+totalCount):String(totalCount));
+      btnVal.textContent=fillColor==='solver'?(countTxt+' · Solver'):countTxt;
+    }
+    if(btn){
+      btn.title=!totalCount
+        ?'No settlement fills in window · Click for fill controls & legend key'
+        :(shownCount+' of '+totalCount+' fills shown'+(cexBandBps>0?' ('+inBandShown+' in ±'+cexBandBps+' bps)':'')+' · Colored by '+(fillColor==='solver'?'Solver':'Side')+' · Click for fill controls & legend key');
+    }
     if(keyEl&&keyEl.replaceChildren&&typeof document!=='undefined'&&document.createElement){
       const item=(glyph,label)=>{const s=document.createElement('span'),i=document.createElement('i');i.textContent=glyph;s.append(i,document.createTextNode(label));return s;};
       keyEl.replaceChildren(
@@ -277,7 +323,7 @@
         statsEl.textContent='No fills in window';
         statsEl.title='';
       }else{
-        const baseTxt=shownCount<totalCount?(shownCount+' of '+totalCount+' fills'):(totalCount+(totalCount===1?' fill':' fills'));
+        const baseTxt=shownCount<totalCount?(shownCount+' of '+totalCount):(totalCount+(totalCount===1?' fill':' fills'));
         if(cexBandBps>0){
           const bSpan=document.createElement('span');bSpan.className='band-stat';
           bSpan.textContent=inBandShown+' in ±'+cexBandBps+' bps';
@@ -508,7 +554,7 @@
       :{xaxis:{...priceAx,domain:[0,1],anchor:'y'},yaxis:{...timeAx,...tRangeV,domain:[0,1],anchor:'x',title:{text:'time · now ↓',font:{size:11}}},yaxis2:{...volAx,domain:[0,1],anchor:'x',overlaying:'y',side:'right',range:[0,upper]}};
     const ch=chartHeight(),topM=horizontal?(hasVisibleDepth?68:40):40,botM=48,plotH=Math.max(180,ch-topM-botM);
     const legendY=1+(horizontal&&hasVisibleDepth?42:10)/plotH;
-    const plotted=Plotly.react('chart',allTraces,{paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:ch,margin:{l:mobile?55:72,r:horizontal?22:(mobile?44:56),t:topM,b:botM},legend:{orientation:'h',x:0,y:legendY,yanchor:'bottom',font:{size:11},tracegroupgap:12,itemclick:'toggle',itemdoubleclick:'toggleothers'},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11},namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,annotations,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-eth-live'}});
+    const plotted=Plotly.react('chart',allTraces,{paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:ch,margin:{l:mobile?55:72,r:horizontal?22:(mobile?44:56),t:topM,b:botM},legend:{orientation:'h',x:0,y:legendY,yanchor:'bottom',font:{size:11},tracegroupgap:12,itemclick:'toggle',itemdoubleclick:'toggleothers'},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11},namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,annotations,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d','select2d','lasso2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-eth-live'}});
     updateVisibleCount(priceRng);
     Promise.resolve(plotted).then(()=>{bindChartHandlers($('chart'));wireCexBandLegend($('chart'));});
   }
@@ -518,6 +564,7 @@
   }
   function openBandPanelAt(anchor,pinned=false){
     const p=ensureBandPanel();if(!p||!anchor||!anchor.getBoundingClientRect)return;
+    if(pinned)hideFillsPopover();
     clearTimeout(bandHideTO);bandOpen=true;if(pinned)bandPinned=true;
     p.hidden=false;
     const r=anchor.getBoundingClientRect();
@@ -575,6 +622,7 @@
     document.body.classList.toggle('chart-fs',on);
     const b=$('fullscreen');if(b){b.textContent=on?'⤡':'⤢';b.setAttribute('aria-pressed',String(on));}
     if(bandPanel)ensureBandPanel();   // reparent into fullscreenElement / .chart-panel
+    ensureFillsPopover();             // reparent fills popover into fullscreenElement / .chart-panel
     requestAnimationFrame(()=>{if($('chart').data)render();});   // #chart (flex:1) now fills the screen
   }
   function toggleFullscreen(){
@@ -745,7 +793,7 @@
       if(nearest){chart._depthHover=chart.data[nearest.curveNumber].customdata[nearest.pointNumber][1];markBookOrder(chart._depthHover,true);pending=requestAnimationFrame(()=>Plotly.Fx.hover(chart,[{curveNumber:nearest.curveNumber,pointNumber:nearest.pointNumber}]));}else hide();
     },{passive:true});
   }
-  function updateVisibleCount(bounds){const mode=current();const funded=mode.normalized_orders.filter(r=>BigInt(r.allocated_sell_atoms)>0n);const selected=funded.filter(r=>($('market').value==='all'||r.quote_token===$('market').value)&&($('dust').checked||Number(r.allocated_quote_atoms)/10**data.metadata[r.quote_token].decimals*Number(mode.quote_usdc_equivalent_rates[r.quote_token])>=1));const visible=selected.filter(r=>!bounds||(Number(r.normalized_price)>=Number(bounds[0])&&Number(r.normalized_price)<=Number(bounds[1])));$('visibleCount').textContent=pair().twap_only?twapRows().length+' scheduled TWAP'+(twapRows().length===1?'':'s')+' · limit book not indexed':visible.length+' displayed orders in view · '+funded.length+' funded in book · '+mode.normalized_orders.length+' total';}
+  function updateVisibleCount(bounds){const mode=current();const funded=mode.normalized_orders.filter(r=>BigInt(r.allocated_sell_atoms)>0n);const selected=funded.filter(r=>($('market').value==='all'||r.quote_token===$('market').value)&&($('dust').checked||Number(r.allocated_quote_atoms)/10**data.metadata[r.quote_token].decimals*Number(mode.quote_usdc_equivalent_rates[r.quote_token])>=1));const visible=selected.filter(r=>!bounds||(Number(r.normalized_price)>=Number(bounds[0])&&Number(r.normalized_price)<=Number(bounds[1])));const isLive=viewMode!=='depth'&&livePair();$('visibleCount').textContent=pair().twap_only?twapRows().length+' scheduled TWAP'+(twapRows().length===1?'':'s')+' · limit book not indexed':(isLive?(visible.length+' in view · '+funded.length+' funded · '+mode.normalized_orders.length+' total'):(visible.length+' displayed orders in view · '+funded.length+' funded in book · '+mode.normalized_orders.length+' total'));}
   function orderLink(uid){const a=document.createElement('a');a.href=orderExplorer(uid);a.textContent='Explorer ↗';a.title='View order on CoW Explorer';a.target='_blank';a.rel='noopener noreferrer';a.addEventListener('click',e=>e.stopPropagation());return a;}
   function highlightOrder(uid){
     markBookOrder(uid);
@@ -892,15 +940,16 @@
     document.querySelector('main').addEventListener('click',event=>{if(transitioning&&event.target!==sel){event.preventDefault();event.stopImmediatePropagation();}},true);
     $('pair').title='Funded order count and buy/sell volume (USDC-equivalent) for each asset’s default quote view. Buy/Sell include remaining scheduled TWAP flow on their side; the TWAPs column is the separate schedule count.';
     $('pair').addEventListener('change',selectPair);bindTokenPicker();
-    if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;livePriceRange=null;const isLive=viewMode!=='depth'&&livePair();if($('priceRangeFilter'))$('priceRangeFilter').hidden=!isLive;if($('fillFilter'))$('fillFilter').hidden=!isLive;if($('fillColorFilter'))$('fillColorFilter').hidden=!isLive;updateLiveChrome(isLive);if(!isLive)stopPricePoll();else startPricePoll();render();updateURL();});
+    if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;livePriceRange=null;const isLive=viewMode!=='depth'&&livePair();if($('priceRangeFilter'))$('priceRangeFilter').hidden=!isLive;updateLiveChrome(isLive);if(!isLive)stopPricePoll();else startPricePoll();render();updateURL();});
+    if($('fillsBtn'))$('fillsBtn').addEventListener('click',e=>{e.stopPropagation();const p=$('fillsPopover');if(p&&!p.hidden)hideFillsPopover();else openFillsPopover();});
     if($('bandBtn'))$('bandBtn').addEventListener('click',e=>{e.stopPropagation();if(bandPanel&&!bandPanel.hidden&&bandPinned)hideBandPanel();else openBandPanelAt($('bandBtn'),true);});
-    document.addEventListener('pointerdown',e=>{if(bandPanel&&!bandPanel.hidden&&!bandPanel.contains(e.target)&&e.target!==$('bandBtn')&&!$('bandBtn')?.contains(e.target))hideBandPanel();});
+    document.addEventListener('pointerdown',e=>{if(bandPanel&&!bandPanel.hidden&&!bandPanel.contains(e.target)&&e.target!==$('bandBtn')&&!$('bandBtn')?.contains(e.target))hideBandPanel();const fp=$('fillsPopover');if(fp&&!fp.hidden&&!fp.contains(e.target)&&e.target!==$('fillsBtn')&&!$('fillsBtn')?.contains(e.target))hideFillsPopover();});
     if($('fillColor'))$('fillColor').addEventListener('change',()=>{fillColor=$('fillColor').value;if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});
     if($('fillTop')){let fillRAF;$('fillTop').addEventListener('input',()=>{fillTop=+$('fillTop').value;if($('fillTopVal'))$('fillTopVal').textContent=fillTop;cancelAnimationFrame(fillRAF);fillRAF=requestAnimationFrame(()=>{if(viewMode!=='depth'&&livePair())renderLive({reuseCommon:true});});});}
     if($('priceRange'))$('priceRange').addEventListener('change',()=>{priceRange=$('priceRange').value;livePriceRange=null;if(viewMode!=='depth')pollPrice();updateURL();});
     if($('fullscreen'))$('fullscreen').addEventListener('click',toggleFullscreen);
     document.addEventListener('fullscreenchange',()=>fsApply(document.fullscreenElement===document.querySelector('.chart-panel')));
-    document.addEventListener('keydown',e=>{if(e.key==='Escape'){if(bandPanel&&!bandPanel.hidden)hideBandPanel();else if(!document.fullscreenElement&&document.querySelector('.chart-panel.fullscreen'))fsApply(false);}});
+    document.addEventListener('keydown',e=>{if(e.key==='Escape'){const fp=$('fillsPopover');if(bandPanel&&!bandPanel.hidden)hideBandPanel();else if(fp&&!fp.hidden)hideFillsPopover();else if(!document.fullscreenElement&&document.querySelector('.chart-panel.fullscreen'))fsApply(false);}});
     let fsRT;window.addEventListener('resize',()=>{if(document.querySelector('.chart-panel.fullscreen')){clearTimeout(fsRT);fsRT=setTimeout(()=>{if($('chart').data)render();},130);}});
     $('market').addEventListener('change',()=>{livePriceRange=null;resetSelection();render();updateURL();});
     $('showUnfunded').addEventListener('change',()=>{bookView=null;highlightOrder(null);renderTable();});
