@@ -54,6 +54,8 @@ CMS_SOLVERS_URL = ('https://cms.cow.fi/api/solvers?fields[0]=displayName'
                    '&pagination[pageSize]=200')
 SOLVERS_EVERY = 1800.0   # refresh the solver name map every ~30min
 WETH_ADDR = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
+NATIVE_ETH = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+ETH_QUOTES = {WETH_ADDR: 'WETH', NATIVE_ETH: 'ETH'}
 # Mainnet Ethereum tokens with live CEX feeds, historic Binance klines, and 24h CoW GPv2 settlements.
 # CEX prices for all tokens are fetched in 3 single-request batch calls (Binance + Coinbase + Kraken),
 # and all GPv2 settlements come from the single existing eth_getLogs scan (zero extra RPC calls).
@@ -78,10 +80,28 @@ TOKENS = [
      'binance': 'PAXGUSDT', 'coinbase': 'PAXG', 'kraken': None, 'kraken_key': None},
 ]
 TOKEN_BY_ID = {t['id']: t for t in TOKENS}
+# Map both WETH and native ETH (0xeeee...) to 'eth' so GPv2 native-ETH buys are captured.
 TOKEN_BY_ADDR = {t['addr'].lower(): t for t in TOKENS}
-STABLES = {'0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48': ('USDC', 6),
-           '0xdac17f958d2ee523a2206206994597c13d831ec7': ('USDT', 6),
-           '0x6b175474e89094c44da98b954eedeac495271d0f': ('DAI', 18)}
+TOKEN_BY_ADDR[NATIVE_ETH] = TOKEN_BY_ID['eth']
+# Mainnet USD stables (aligned with config/mainnet/catalog.json + major USD stables).
+STABLES = {
+    '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48': ('USDC', 6),
+    '0xdac17f958d2ee523a2206206994597c13d831ec7': ('USDT', 6),
+    '0x6b175474e89094c44da98b954eedeac495271d0f': ('DAI', 18),
+    '0xdc035d45d973e3ec169d2276ddab16f1e407384f': ('USDS', 18),
+    '0x4c9edd5852cd905f086c759e8383e09bff1e68b3': ('USDe', 18),
+    '0x6c3ea9036406852006290770bedfcaba0e23a0e8': ('PYUSD', 6),
+    '0x40d16fc0246ad3160ccc09b8d0d3a2cd28ae6c2f': ('GHO', 18),
+    '0x8292bb45bf1ee4d140127049757c2e0ff06317ed': ('RLUSD', 18),
+    '0x5f98805a4e8be255a32880fdec7f6728c6568ba0': ('LUSD', 18),
+    '0x853d955acef822db058eb8505911ed77f175b99e': ('FRAX', 18),
+    '0xcacd6fd266af91b8aed52accc382b4e165586e29': ('frxUSD', 18),
+    '0xf939e0a03fb07f59a73314e73794be0e57ac1b4e': ('crvUSD', 18),
+    '0x8d0d000ee44948fc98c9b98a4fa4921476f08b0d': ('USD1', 18),
+}
+QUOTE_DEC_BY_SYM = {sym: dec for sym, dec in STABLES.values()}
+QUOTE_DEC_BY_SYM.update({'ETH': 18, 'WETH': 18})
+SETTLE_SCHEMA = 2                # bump triggers one-time 24h rescan when coverage expands
 SETTLE_EVERY = 15.0              # steady-state scan for new settlements every ~15s
 SETTLE_BACKFILL_EVERY = 2.0      # shorter cadence while backfilling older 24h history
 SETTLE_LOOKBACK_FAST = 320       # blocks (~1h) scanned immediately on first run
@@ -313,38 +333,77 @@ def _block_time_ms(url, blk):
 
 
 def _decode_trade(lg):
-    """GPv2 Trade log -> a supported token/stable settlement {token,blk,side,exec,vol,quote,dec,bdec,uid}, or None."""
+    """GPv2 Trade log -> a supported token/stable or non-ETH token/(W)ETH settlement, or None."""
     d = lg['data'][2:]
     w = lambda i: d[i * 64:(i + 1) * 64]
     sell = '0x' + w(0)[-40:]
     buy = '0x' + w(1)[-40:]
     sell_amt, buy_amt = int(w(2), 16), int(w(3), 16)
+    if not (sell_amt > 0 and buy_amt > 0):
+        return None
     off = int(w(5), 16) * 2                      # byte offset of the orderUid bytes (chars)
     ulen = int(d[off:off + 64], 16)
     uid = '0x' + d[off + 64:off + 64 + ulen * 2]
     s, b = sell.lower(), buy.lower()
+    blk = int(lg['blockNumber'], 16)
+    # 1. Supported token (including native ETH buys) <-> USD stablecoin
     if s in TOKEN_BY_ADDR and b in STABLES:
         tok = TOKEN_BY_ADDR[s]; sym, dec = STABLES[b]; bdec = tok['decimals']
         vol = buy_amt / 10 ** dec; px = vol / (sell_amt / 10 ** bdec); side = 'sell'
-    elif b in TOKEN_BY_ADDR and s in STABLES:
+        if not (px > 0 and vol >= 1):
+            return None
+        return {'token': tok['id'], 'blk': blk, 'side': side, 'exec': _round_price(px),
+                'vol': round(vol), 'quote': sym, 'dec': dec, 'bdec': bdec, 'uid': uid}
+    if b in TOKEN_BY_ADDR and s in STABLES:
         tok = TOKEN_BY_ADDR[b]; sym, dec = STABLES[s]; bdec = tok['decimals']
         vol = sell_amt / 10 ** dec; px = vol / (buy_amt / 10 ** bdec); side = 'buy'
-    else:
-        return None
-    if not (px > 0 and vol >= 1 and sell_amt > 0 and buy_amt > 0):
-        return None
-    return {'token': tok['id'], 'blk': int(lg['blockNumber'], 16), 'side': side, 'exec': _round_price(px),
-            'vol': round(vol), 'quote': sym, 'dec': dec, 'bdec': bdec, 'uid': uid}
+        if not (px > 0 and vol >= 1):
+            return None
+        return {'token': tok['id'], 'blk': blk, 'side': side, 'exec': _round_price(px),
+                'vol': round(vol), 'quote': sym, 'dec': dec, 'bdec': bdec, 'uid': uid}
+    # 2. Non-ETH supported token <-> ETH/WETH (converted to USD at the trade's timestamp in _finalize_new_trades)
+    if s in TOKEN_BY_ADDR and TOKEN_BY_ADDR[s]['id'] != 'eth' and b in ETH_QUOTES:
+        tok = TOKEN_BY_ADDR[s]; bdec = tok['decimals']
+        vol_eth = buy_amt / 1e18; px_eth = vol_eth / (sell_amt / 10 ** bdec)
+        if not (px_eth > 0 and vol_eth > 0):
+            return None
+        return {'token': tok['id'], 'blk': blk, 'side': 'sell', 'exec_eth': px_eth, 'vol_eth': vol_eth,
+                'quote': ETH_QUOTES[b], 'dec': 18, 'bdec': bdec, 'uid': uid}
+    if b in TOKEN_BY_ADDR and TOKEN_BY_ADDR[b]['id'] != 'eth' and s in ETH_QUOTES:
+        tok = TOKEN_BY_ADDR[b]; bdec = tok['decimals']
+        vol_eth = sell_amt / 1e18; px_eth = vol_eth / (buy_amt / 10 ** bdec)
+        if not (px_eth > 0 and vol_eth > 0):
+            return None
+        return {'token': tok['id'], 'blk': blk, 'side': 'buy', 'exec_eth': px_eth, 'vol_eth': vol_eth,
+                'quote': ETH_QUOTES[s], 'dec': 18, 'bdec': bdec, 'uid': uid}
+    return None
 
 
-def _order_limit(uid, side, dec, base_dec=18):
-    """Signed limit price (stable per base token) for an order, from the orderbook API; None on failure."""
+def _eth_usd_at(t_ms, cex_pts, d1_rows):
+    """Best ETH/USD price at timestamp t_ms: live 1s CEX within 2m -> 5m klines within 15m -> nearest available."""
+    if cex_pts:
+        best = min(cex_pts, key=lambda d: abs(d['t'] - t_ms))
+        if abs(best['t'] - t_ms) <= 120_000 and best.get('p', 0) > 0:
+            return float(best['p'])
+    if d1_rows:
+        best = min(d1_rows, key=lambda r: abs(r[0] - t_ms))
+        if abs(best[0] - t_ms) <= 15 * 60_000 and best[1] > 0:
+            return float(best[1])
+        if best[1] > 0:
+            return float(best[1])
+    if cex_pts and cex_pts[-1].get('p', 0) > 0:
+        return float(cex_pts[-1]['p'])
+    return None
+
+
+def _order_limit(uid, side, dec, base_dec=18, quote_usd=1.0):
+    """Signed limit price (USD per base token) for an order, from the orderbook API; None on failure."""
     try:
         o = _get('https://api.cow.fi/mainnet/api/v1/orders/' + uid, timeout=8)
         sa, ba = int(o['sellAmount']), int(o['buyAmount'])
-        if side == 'sell':      # sold base -> min stable/base willing to accept
-            return _round_price((ba / 10 ** dec) / (sa / 10 ** base_dec))
-        return _round_price((sa / 10 ** dec) / (ba / 10 ** base_dec))   # bought base -> max stable/base
+        if side == 'sell':      # sold base -> min quote/base willing to accept
+            return _round_price(((ba / 10 ** dec) / (sa / 10 ** base_dec)) * quote_usd)
+        return _round_price(((sa / 10 ** dec) / (ba / 10 ** base_dec)) * quote_usd)   # bought base -> max quote/base
     except Exception:
         return None
 
@@ -386,7 +445,7 @@ def _poll_uni_once(rpc, last_block):
     return {'t': block_ts_ms, 'p': mid, 'block': block}, block, block
 
 
-def _scan_settlement_chunks(rpc, frm, to, settles, seen, by_uid, block_ts, latest_blk, latest_ts_ms):
+def _scan_settlement_chunks(rpc, frm, to, settles, seen, by_uid, block_ts, latest_blk, latest_ts_ms, eth_usd_fn=None):
     """Scan [frm, to] forward in SETTLE_CHUNK slices. Returns (ok, last_completed_blk)."""
     blk, last_ok = frm, frm - 1
     new_trades = []
@@ -395,12 +454,12 @@ def _scan_settlement_chunks(rpc, frm, to, settles, seen, by_uid, block_ts, lates
         try:
             logs = _settlement_logs(rpc, blk, c_to, [[TRADE_TOPIC, SETTLE_TOPIC]])
         except Exception:
-            _finalize_new_trades(rpc, new_trades, settles, by_uid, block_ts, latest_blk, latest_ts_ms)
+            _finalize_new_trades(rpc, new_trades, settles, seen, by_uid, block_ts, latest_blk, latest_ts_ms, eth_usd_fn)
             return False, last_ok
         _ingest_logs(logs, new_trades, seen, by_uid, block_ts)
         last_ok = c_to
         blk = c_to + 1
-    _finalize_new_trades(rpc, new_trades, settles, by_uid, block_ts, latest_blk, latest_ts_ms)
+    _finalize_new_trades(rpc, new_trades, settles, seen, by_uid, block_ts, latest_blk, latest_ts_ms, eth_usd_fn)
     return True, last_ok
 
 
@@ -431,7 +490,7 @@ def _ingest_logs(logs, new_trades, seen, by_uid, block_ts):
         new_trades.append(t)
 
 
-def _finalize_new_trades(rpc, new_trades, settles, by_uid, block_ts, latest_blk, latest_ts_ms):
+def _finalize_new_trades(rpc, new_trades, settles, seen, by_uid, block_ts, latest_blk, latest_ts_ms, eth_usd_fn=None):
     if not new_trades:
         return
     missing_blks = sorted({t['blk'] for t in new_trades if t['blk'] not in block_ts})
@@ -446,6 +505,18 @@ def _finalize_new_trades(rpc, new_trades, settles, by_uid, block_ts, latest_blk,
                     block_ts[b] = latest_ts_ms - max(0, latest_blk - b) * 12_000
     for t in new_trades:
         t['t'] = block_ts[t['blk']]
+        if 'exec_eth' in t:
+            eth_px = eth_usd_fn(t['t']) if eth_usd_fn else None
+            if not (eth_px and eth_px > 0):
+                seen.discard(t['uid'])
+                continue
+            vol_usd = t['vol_eth'] * eth_px
+            if vol_usd < 1:
+                continue
+            t['exec'] = _round_price(t['exec_eth'] * eth_px)
+            t['vol'] = round(vol_usd)
+            t['quote_usd'] = eth_px
+            t.pop('exec_eth', None); t.pop('vol_eth', None)
         settles.append(t)
         by_uid[t['uid']] = t
 
@@ -456,7 +527,7 @@ def _backfill_limits(settles, batch=SETTLE_LIMIT_BATCH):
     if not missing:
         return
     with ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
-        futs = {pool.submit(_order_limit, t['uid'], t['side'], t.get('dec', 6), t.get('bdec', 18)): t for t in missing}
+        futs = {pool.submit(_order_limit, t['uid'], t['side'], t.get('dec', 6), t.get('bdec', 18), t.get('quote_usd', 1.0)): t for t in missing}
         for fut, t in futs.items():
             try:
                 t['limit'] = fut.result()
@@ -464,7 +535,7 @@ def _backfill_limits(settles, batch=SETTLE_LIMIT_BATCH):
                 t['limit'] = None
 
 
-def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_state, solver_names, settle_out):
+def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_state, solver_names, settle_out, eth_usd_fn=None):
     """Advance live head scan + progressive 24h backward backfill across all supported mainnet tokens,
     enrich limits, prune to 24h, and write per-token JSON files (<out_dir>/<id>-settlements.json).
     Returns True while historical backfill or limit enrichment still has work pending (and made progress)."""
@@ -473,7 +544,7 @@ def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_sta
     # 1. Head scan: always capture the latest ~1h (or delta since last) immediately so live view never waits.
     if not scan_state.get('last'):
         head_from = max(target_earliest, latest - SETTLE_LOOKBACK_FAST)
-        ok, last_ok = _scan_settlement_chunks(rpc, head_from, latest, settles, seen, by_uid, block_ts, latest, now)
+        ok, last_ok = _scan_settlement_chunks(rpc, head_from, latest, settles, seen, by_uid, block_ts, latest, now, eth_usd_fn)
         if last_ok >= head_from:
             scan_state['last'] = latest if ok else last_ok
             if not scan_state.get('earliest') or scan_state['earliest'] > head_from:
@@ -481,7 +552,7 @@ def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_sta
             made_progress = True
     elif latest > scan_state['last']:
         head_from = max(target_earliest, scan_state['last'] + 1)
-        ok, last_ok = _scan_settlement_chunks(rpc, head_from, latest, settles, seen, by_uid, block_ts, latest, now)
+        ok, last_ok = _scan_settlement_chunks(rpc, head_from, latest, settles, seen, by_uid, block_ts, latest, now, eth_usd_fn)
         if last_ok >= head_from:
             scan_state['last'] = latest if ok else last_ok
             made_progress = True
@@ -502,7 +573,7 @@ def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_sta
             _ingest_logs(logs, new_trades, seen, by_uid, block_ts)
             earliest = c_frm
             made_progress = True
-        _finalize_new_trades(rpc, new_trades, settles, by_uid, block_ts, latest, now)
+        _finalize_new_trades(rpc, new_trades, settles, seen, by_uid, block_ts, latest, now, eth_usd_fn)
         scan_state['earliest'] = earliest
 
     # 3. Enrich signed limits (largest trades first), prune to 24h, sort chronologically, atomic write per token.
@@ -534,6 +605,7 @@ def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_sta
                 'limit': t.get('limit'), 'vol': t['vol'], 'quote': t['quote'],
                 'uid': t['uid'], 'solver': sname(t), 'solverAddr': t.get('solverAddr'),
                 **({'blk': t['blk']} if t.get('blk') else {}),
+                **({'quoteUsd': t['quote_usd']} if t.get('quote_usd') else {}),
             })
     out_dir = settle_out.parent
     for tok in TOKENS:
@@ -541,6 +613,7 @@ def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_sta
         path = settle_out if tid == 'eth' else (out_dir / f'{tid}-settlements.json')
         body = json.dumps({
             'as_of': now, 'pair': tok['pair'], 'source': 'CoW GPv2 settlements',
+            'settle_schema': SETTLE_SCHEMA,
             'window_ms': SETTLE_MAX_AGE,
             'from_block': scan_state.get('earliest') or None,
             'to_block': scan_state.get('last') or None,
@@ -608,7 +681,7 @@ def main():
         if s_file.exists():
             try:
                 prior_s = json.loads(s_file.read_bytes())
-                if tid == 'eth' and all_settle_files:
+                if tid == 'eth' and all_settle_files and prior_s.get('settle_schema') == SETTLE_SCHEMA:
                     if isinstance(prior_s.get('from_block'), int) and prior_s['from_block'] > 0:
                         scan_state['earliest'] = prior_s['from_block']
                     if isinstance(prior_s.get('to_block'), int) and prior_s['to_block'] > 0:
@@ -616,14 +689,32 @@ def main():
                 for t in prior_s.get('trades', []):
                     if t.get('uid') and t['uid'] not in seen:
                         seen.add(t['uid'])
-                        dec = 18 if t.get('quote') == 'DAI' else 6
+                        dec = QUOTE_DEC_BY_SYM.get(t.get('quote'), 18)
                         d = {**t, 'token': tid, 'dec': dec, 'bdec': tok['decimals']}
+                        if t.get('quoteUsd'):
+                            d['quote_usd'] = float(t['quoteUsd'])
                         settles.append(d); by_uid[t['uid']] = d
             except Exception:
                 pass
 
+    eth_d1_retry = [0.0]
+
+    def eth_usd_lookup(t_ms):
+        with lock:
+            cex_snap = list(cex_by_tok['eth'])
+        d1 = (hist_by_bn.get('ETHUSDT') or {}).get('d1')
+        if not d1 and time.time() - eth_d1_retry[0] >= 30.0:
+            eth_d1_retry[0] = time.time()
+            try:
+                d1 = _klines('5m', 288, symbol='ETHUSDT')
+                if d1:
+                    hist_by_bn.setdefault('ETHUSDT', {})['d1'] = d1
+            except Exception:
+                d1 = None
+        return _eth_usd_at(t_ms, cex_snap, d1)
+
     def write_settlements(now, latest):
-        return step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_state, solver_names, settle_out)
+        return step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_state, solver_names, settle_out, eth_usd_fn=eth_usd_lookup)
 
     def hist_worker():
         bn_syms = sorted({t['binance'] for t in TOKENS if t.get('binance')})

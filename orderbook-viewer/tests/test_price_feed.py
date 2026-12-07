@@ -125,7 +125,7 @@ class PriceFeedTests(unittest.TestCase):
 
         limit_calls = []
 
-        def fake_limit(uid, side, dec, base_dec=18):
+        def fake_limit(uid, side, dec, base_dec=18, quote_usd=1.0):
             limit_calls.append(uid)
             return 1960.0
 
@@ -171,7 +171,7 @@ class PriceFeedTests(unittest.TestCase):
 
         # Verify _backfill_limits prioritizes largest trade volume first
         order = []
-        with patch.object(price_feed, '_order_limit', side_effect=lambda u, s, d, bdec=18: (order.append(u), 2000.0)[1]):
+        with patch.object(price_feed, '_order_limit', side_effect=lambda u, s, d, bdec=18, q_usd=1.0: (order.append(u), 2000.0)[1]):
             price_feed._backfill_limits([
                 {'uid': 'small', 'side': 'buy', 'vol': 100, 'dec': 6},
                 {'uid': 'huge', 'side': 'sell', 'vol': 500_000, 'dec': 6},
@@ -231,6 +231,105 @@ class PriceFeedTests(unittest.TestCase):
             self.assertFalse(catching_up)
             self.assertTrue((Path(td) / 'wbtc-settlements.json').exists())
             self.assertTrue((Path(td) / 'cow-settlements.json').exists())
+
+    def test_native_eth_extended_stables_and_eth_quoted_trades(self):
+        usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+        usde = '0x4c9edd5852cd905f086c759e8383e09bff1e68b3'
+        pyusd = '0x6c3ea9036406852006290770bedfcaba0e23a0e8'
+        frxusd = '0xcacd6fd266af91b8aed52accc382b4e165586e29'
+        cow = price_feed.TOKEN_BY_ID['cow']['addr']
+        link = price_feed.TOKEN_BY_ID['link']['addr']
+        w = lambda n: f'{n:064x}'
+        wa = lambda a: a[2:].rjust(64, '0')
+
+        def mk_log(sell_tok, buy_tok, sell_amt, buy_amt, blk, uid_byte, ts_sec=None):
+            uid = bytes([uid_byte]) * 56
+            data = '0x' + wa(sell_tok) + wa(buy_tok) + w(sell_amt) + w(buy_amt) + w(0) + w(6 * 32) + w(len(uid)) + uid.hex()
+            lg = {
+                'topics': [price_feed.TRADE_TOPIC],
+                'data': data,
+                'blockNumber': hex(blk),
+                'transactionHash': '0x' + f'{blk:064x}',
+            }
+            if ts_sec is not None:
+                lg['blockTimestamp'] = hex(ts_sec)
+            return lg
+
+        # 1. Native ETH (0xeeee...) buy against USDC -> token='eth', side='buy'
+        dec_native = price_feed._decode_trade(mk_log(usdc, price_feed.NATIVE_ETH, 3000 * 10**6, 2 * 10**18, 20_000_000, 0x51))
+        self.assertEqual(dec_native['token'], 'eth')
+        self.assertEqual(dec_native['side'], 'buy')
+        self.assertEqual(dec_native['exec'], 1500.0)
+        self.assertEqual(dec_native['vol'], 3000)
+        self.assertEqual(dec_native['quote'], 'USDC')
+
+        # 2. Extended catalog USD stables: USDe (18 dec), frxUSD (18 dec), PYUSD (6 dec)
+        dec_usde = price_feed._decode_trade(mk_log(usde, cow, 860 * 10**18, 10_000 * 10**18, 20_000_001, 0x52))
+        self.assertEqual((dec_usde['token'], dec_usde['side'], dec_usde['quote'], dec_usde['exec'], dec_usde['vol']),
+                         ('cow', 'buy', 'USDe', 0.086, 860))
+        dec_frx = price_feed._decode_trade(mk_log(cow, frxusd, 10_000 * 10**18, 850 * 10**18, 20_000_002, 0x53))
+        self.assertEqual((dec_frx['token'], dec_frx['side'], dec_frx['quote'], dec_frx['exec'], dec_frx['vol']),
+                         ('cow', 'sell', 'frxUSD', 0.085, 850))
+        dec_pyusd = price_feed._decode_trade(mk_log(pyusd, price_feed.NATIVE_ETH, 1460 * 10**6, 10**18, 20_000_003, 0x54))
+        self.assertEqual((dec_pyusd['token'], dec_pyusd['side'], dec_pyusd['quote'], dec_pyusd['exec'], dec_pyusd['vol']),
+                         ('eth', 'buy', 'PYUSD', 1460.0, 1460))
+
+        # 3. Non-ETH token <-> WETH / native ETH decoded as exec_eth/vol_eth and converted via eth_usd_fn
+        latest = 20_000_100
+        now_ms = 1_800_000_000_000
+        ts_recent = (now_ms - 60_000) // 1000
+        # Buy 20,000 COW with 1 WETH at ETH=$1600 -> exec=$0.08, vol=$1600
+        cow_weth = mk_log(price_feed.WETH_ADDR, cow, 10**18, 20_000 * 10**18, latest - 2, 0x61, ts_sec=ts_recent)
+        # Sell 100 LINK for 0.5 native ETH at ETH=$1600 -> exec=$8.0, vol=$800
+        link_eth = mk_log(link, price_feed.NATIVE_ETH, 100 * 10**18, 5 * 10**17, latest - 1, 0x62, ts_sec=ts_recent)
+        # Dust COW/WETH trade ($0.16 < $1) must be skipped
+        cow_dust = mk_log(price_feed.WETH_ADDR, cow, 10**14, 2 * 10**18, latest - 1, 0x63, ts_sec=ts_recent)
+        # WETH <-> native ETH must NOT be captured as an ETH-quoted trade
+        self.assertIsNone(price_feed._decode_trade(mk_log(price_feed.WETH_ADDR, price_feed.NATIVE_ETH, 10**18, 10**18, latest, 0x64)))
+
+        seen_limits = []
+        def fake_limit(uid, side, dec, base_dec=18, quote_usd=1.0):
+            seen_limits.append((uid, side, dec, base_dec, quote_usd))
+            return price_feed._round_price(0.081 if side == 'buy' else 7.95)
+
+        logs_by_blk = {latest - 2: [cow_weth], latest - 1: [link_eth, cow_dust]}
+        def fake_logs(_rpc, frm, to, _topics=None):
+            return [lg for b, lgs in logs_by_blk.items() if frm <= b <= to for lg in lgs]
+
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(price_feed, '_settlement_logs', side_effect=fake_logs), \
+             patch.object(price_feed, '_order_limit', side_effect=fake_limit):
+            out_path = Path(td) / 'eth-settlements.json'
+            price_feed.step_settlements(
+                'http://rpc.invalid', now_ms, latest, [], set(), {}, {}, {'last': 0, 'earliest': 0}, {},
+                out_path, eth_usd_fn=lambda _t: 1600.0
+            )
+            cow_out = json.loads((Path(td) / 'cow-settlements.json').read_bytes())
+            link_out = json.loads((Path(td) / 'link-settlements.json').read_bytes())
+            self.assertEqual(cow_out['settle_schema'], price_feed.SETTLE_SCHEMA)
+            self.assertEqual(len(cow_out['trades']), 1)  # dust filtered out
+            c_tr = cow_out['trades'][0]
+            self.assertEqual((c_tr['side'], c_tr['exec'], c_tr['vol'], c_tr['quote'], c_tr['quoteUsd']),
+                             ('buy', 0.08, 1600, 'WETH', 1600.0))
+            self.assertEqual(len(link_out['trades']), 1)
+            l_tr = link_out['trades'][0]
+            self.assertEqual((l_tr['side'], l_tr['exec'], l_tr['vol'], l_tr['quote'], l_tr['quoteUsd']),
+                             ('sell', 8.0, 800, 'ETH', 1600.0))
+            self.assertEqual({x[4] for x in seen_limits}, {1600.0})
+
+        # 4. _order_limit converts ETH-quoted signed order amounts using quote_usd
+        with patch.object(price_feed, '_get', return_value={'sellAmount': str(10**18), 'buyAmount': str(20_000 * 10**18)}):
+            self.assertEqual(price_feed._order_limit('0x1', 'buy', 18, base_dec=18, quote_usd=1600.0), 0.08)
+        with patch.object(price_feed, '_get', return_value={'sellAmount': str(100 * 10**18), 'buyAmount': str(5 * 10**17)}):
+            self.assertEqual(price_feed._order_limit('0x2', 'sell', 18, base_dec=18, quote_usd=1600.0), 8.0)
+
+        # 5. _eth_usd_at prefers 1s CEX within 2m, else 5m d1 klines within 15m, else nearest
+        cex = [{'t': now_ms - 30_000, 'p': 1602.0}, {'t': now_ms, 'p': 1605.0}]
+        d1 = [[now_ms - 3600_000, 1550.0], [now_ms - 300_000, 1590.0]]
+        self.assertEqual(price_feed._eth_usd_at(now_ms - 25_000, cex, d1), 1602.0)
+        self.assertEqual(price_feed._eth_usd_at(now_ms - 3500_000, cex, d1), 1550.0)
+        self.assertEqual(price_feed._eth_usd_at(now_ms - 7200_000, [], d1), 1550.0)
+        self.assertIsNone(price_feed._eth_usd_at(now_ms, [], []))
 
 
 if __name__ == '__main__':
