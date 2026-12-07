@@ -419,8 +419,8 @@
         const k=cexBandBps/1e4,up=cexLine.p.map(p=>p*(1+k)),dn=cexLine.p.map(p=>p*(1-k));
         const tPoly=[...cexLine.t,...cexLine.t.slice().reverse()],pPoly=[...up,...dn.slice().reverse()];
         bandTr.push({
-          type:'scatter',mode:'lines',fill:'toself',fillcolor:'rgba(232,196,106,0.13)',
-          line:{color:'rgba(232,196,106,0.34)',width:0.75},
+          type:'scatter',mode:'lines',fill:'toself',fillcolor:'rgba(232,196,106,0.22)',
+          line:{color:'rgba(232,196,106,0)',width:0},
           x:horizontal?tPoly:pPoly,y:horizontal?pPoly:tPoly,
           xaxis:'x',yaxis:'y',hoverinfo:'skip',showlegend:false,
           meta:{cexBand:true,bandFor:cexLine.name}
@@ -494,12 +494,28 @@
         return lines.join('<br>');
       };
       const nearP=(arr,t,maxDiff)=>{if(!arr||!arr.length)return null;let best=arr[0],bd=Math.abs(arr[0].t-t);for(const d of arr){const dd=Math.abs(d.t-t);if(dd<bd){bd=dd;best=d;}}return bd<=maxDiff?best.p:null;};
-      const nearHist=(rows,t,maxDiff)=>{if(!rows||!rows.length)return null;let best=rows[0],bd=Math.abs(rows[0][0]-t);for(const d of rows){const dd=Math.abs(d[0]-t);if(dd<bd){bd=dd;best=d;}}return bd<=maxDiff?best[1]:null;};
-      const cexA=(priceData&&priceData.cex)||[],oncA=(priceData&&priceData.onchain)||[],histD1=(histData&&histData.d1)||[];
-      // Match fills to the live 1s CEX median (within 2m) first, falling back to 5m ETH/USD klines (within 6m) for 24h fills.
-      const cexAt=t=>nearP(cexA,t,120000)??nearHist(histD1,t,360000);
+      const interpHist=(rows,t,maxDiff)=>{
+        if(!rows||!rows.length)return null;
+        let prev=null;
+        for(const d of rows){
+          if(d[0]===t)return d[1];
+          if(d[0]>t){
+            if(prev&&(d[0]-prev[0])<=maxDiff*2)return prev[1]+(d[1]-prev[1])*((t-prev[0])/(d[0]-prev[0]));
+            if((d[0]-t)<=maxDiff)return d[1];
+            return prev&&(t-prev[0])<=maxDiff?prev[1]:null;
+          }
+          prev=d;
+        }
+        return prev&&Math.abs(t-prev[0])<=maxDiff?prev[1]:null;
+      };
+      const cexA=(priceData&&priceData.cex)||[],oncA=(priceData&&priceData.onchain)||[],rawD1=(histData&&histData.d1)||[];
+      const latP=priceData&&priceData.latest;
+      const histD1=(rawD1.length&&latP&&Number.isFinite(latP.cex)&&Number.isFinite(latP.t)&&latP.t>rawD1[rawD1.length-1][0])
+        ?[...rawD1,[latP.t,latP.cex]]:rawD1;
+      // Match fills to the live 1s CEX median (within 2m) first, falling back to linearly interpolated 5m klines (matching the plotted line) for 24h fills.
+      const cexAt=t=>nearP(cexA,t,120000)??interpHist(histD1,t,360000);
       const oncAt=t=>nearP(oncA,t,120000);
-      // CEX band: when active (1-10 bps), fills executed within ±bps of the CEX reference at their
+      // CEX band: when active (1-50 bps), fills executed within ±bps of the CEX reference at their
       // time stay solid; fills (and their whiskers) outside the band fade while remaining legible. Off (0) -> all solid.
       const inBand=s=>{if(!cexBandBps)return true;const m=cexAt(s.t);if(m==null)return true;return Math.abs(s.exec-m)<=m*cexBandBps/1e4;};
       const bandBase=s=>inBand(s)?1:0.24;
@@ -647,7 +663,7 @@
     if(!bandPanel){
       const p=document.createElement('div');p.className='cex-band';p.hidden=true;
       const val=document.createElement('b');val.id='cexBandVal';val.textContent=cexBandBps?('±'+cexBandBps+' bps'):'off';
-      const inp=document.createElement('input');inp.type='range';inp.id='cexBandRange';inp.min='0';inp.max='10';inp.step='1';inp.value=String(cexBandBps);inp.setAttribute('aria-label','CEX price band in bps');
+      const inp=document.createElement('input');inp.type='range';inp.id='cexBandRange';inp.min='0';inp.max='50';inp.step='1';inp.value=String(cexBandBps);inp.setAttribute('aria-label','CEX price band in bps');
       p.append(document.createTextNode('CEX band '),val,inp);
       p.addEventListener('mouseenter',()=>{clearTimeout(bandHideTO);bandOpen=true;});
       p.addEventListener('mouseleave',()=>{if(bandPinned)return;clearTimeout(bandHideTO);bandHideTO=setTimeout(()=>{hideBandPanel();},260);});

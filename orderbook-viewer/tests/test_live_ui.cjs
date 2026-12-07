@@ -465,6 +465,8 @@ test('ensureBandPanel and ensureFillsPopover mount inside fullscreenElement or .
   const fillsPop = h.api.ensureFillsPopover();
   assert.equal(panel.parentElement, chartPanel);
   assert.equal(fillsPop.parentElement, chartPanel);
+  const slider = panel.children.find(c => c.id === 'cexBandRange');
+  assert.equal(slider.max, '50');
 
   h.context.document.fullscreenElement = fsEl;
   h.api.ensureBandPanel();
@@ -528,6 +530,28 @@ test('24h view plots fills across full 24h window, extends ETH/USD to latest liv
   assert.match(tipRecent, /than CEX/);
   // Backfilling indicator shown cleanly in popover stats
   assert.match(h.context.document.getElementById('liveFillStats').textContent, /loading 24h/);
+
+  // Band ribbon is borderless (line.width === 0) to prevent SVG miter spikes on jagged 5m candles,
+  // and cexAt linearly interpolates between adjacent 5m candles so fills inside the ribbon stay in-band!
+  const bandTrace = chart.data.find(t => t.meta && t.meta.cexBand);
+  assert.ok(bandTrace);
+  assert.equal(bandTrace.line.width, 0);
+  const tSeg0 = now - 6 * 3600_000, tSeg1 = tSeg0 + 300_000;
+  h.api.setState({
+    cexBandBps: 10,
+    histData: {d1: [[tSeg0, 0.0826], [tSeg1, 0.0828]]},
+    settleData: {
+      trades: [
+        // 47s after tSeg0 -> interpolated CEX is 0.082631, so exec=0.082701 is 8.4 bps (IN ±10 bps band!).
+        // Nearest-candle snapping to 0.0826 would wrongly compute 12.2 bps and fade it out!
+        {t: tSeg0 + 47_000, side: 'buy', exec: 0.082701, limit: 0.083, vol: 11284, quote: 'WETH', quoteUsd: 1436, uid: '0xinterp', solver: 'Rizzolver'},
+      ],
+    },
+  });
+  h.api.renderLive();
+  const interpBuy = chart.data.find(t => t.name === 'Buy fills');
+  assert.equal(interpBuy.marker.opacity[0], 1);
+  assert.match(interpBuy.customdata[0][0], /8 bps worse.*than CEX/);
 });
 
 test('multi-token live views support WBTC/COW/LINK with per-token fetches, adaptive formatting, and epoch guard on switch', async () => {
