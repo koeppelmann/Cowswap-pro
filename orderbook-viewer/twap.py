@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import sys
 import time
 import urllib.request
 import uuid
@@ -70,7 +71,7 @@ def decode_created(log):
     sell,buy=address(0),address(1)
     if sell==buy or int(sell,16)==0 or int(buy,16)==0 or sell==NATIVE:raise ValueError('invalid_twap_tokens')
     if not (number(3)>0 and number(4)>0 and number(5)<MAX_VALID_TO and 1<number(6)<=MAX_VALID_TO and 0<number(7)<=365*86400 and number(8)<=number(7)):raise ValueError('invalid_twap_parameters')
-    owner='0x'+log['topics'][1][-40:];digest='0x'+keccak256(raw).hex()
+    owner='0x'+log['topics'][1][-40:].lower();digest='0x'+keccak256(raw).hex()
     return {'id':owner+':'+digest,'owner':owner,'schedule_hash':digest,'handler':handler,'sell_token':address(0),'buy_token':address(1),'receiver':address(2),'part_sell_atoms':str(number(3)),'min_buy_atoms':str(number(4)),'start_time':number(5),'total_parts':number(6),'interval_seconds':number(7),'span_seconds':number(8),'creation_tx':log['transactionHash'],'creation_block':int(log['blockNumber'],16),'event_index':int(log['logIndex'],16),'_app_data':'0x'+words[9].hex()}
 
 
@@ -161,7 +162,12 @@ def collect_twap_schedules(metadata,block_number,block_hash,workdir,cache_root=N
         except Exception:api={'records':[],'status':'unavailable','reason':'optional_source_failed'}
         guard=(store/'index.lock').open('a')
         try:
-            fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            lock_deadline=min(deadline,time.monotonic()+2.0)
+            while True:
+                try:fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB);break
+                except BlockingIOError:
+                    if time.monotonic()>=lock_deadline:raise
+                    time.sleep(0.05)
             path=store/'index.json';index=json.loads(path.read_text()) if path.exists() else None
             if index:
                 anchor=rpc(url,'eth_getBlockByNumber',[hex(min(index['through_block'],block_number)),False])
@@ -280,7 +286,9 @@ def collect_twap_schedules(metadata,block_number,block_hash,workdir,cache_root=N
             except BlockingIOError:pass
         coverage={'status':'available','from_block':index['from_block'],'to_block':block_number,'block':block_number,'block_hash':block_hash,'gaps':index.get('gaps',[]),'indexed_parents':len(records),'invalid_event_count':invalid_events,'ongoing_parents':len(output),'pending_state_parents':unknown_states,'metadata_unavailable_tokens':sorted(tokens-set(metadata)-set(extra)),'api_status':api.get('status','unavailable'),'api_source':api.get('source'),'api_total_count':api.get('total_count'),'api_fetched_count':api.get('fetched_count',len(api.get('records',[]))),'api_observed_at':api.get('observed_at'),'api_complete_query':api.get('complete_query',False),'api_reason':api.get('reason'),'invalid_api_parent_count':invalid_api,'complete_census':False,'scope':'Public index candidates plus recent canonical events, revalidated on-chain; private, Merkle and custom handlers not enumerated.'}
         result={'schedules':output,'coverage':coverage,'metadata':extra}
-    except Exception:
+    except Exception as error:
+        error_detail=type(error).__name__+(f': {str(error)[:160]}' if str(error) else '')
+        print(f'[twap:{network}] collection failed: {error_detail}',file=sys.stderr,flush=True)
         result=unavailable
     _atomic(workdir/'twap-schedules.json',{'result':result,'rpc_evidence':evidence})
     return result

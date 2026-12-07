@@ -3,6 +3,7 @@ from decimal import Decimal, localcontext
 from fractions import Fraction
 import json
 import hashlib
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -12,12 +13,24 @@ import networks
 from ethereum_crypto import keccak256
 
 STATE_VIEW='0x7ffe42c4a5deea5b0fec41c94c136cf115597227'
+STATE_VIEW_BY_NETWORK={
+ 'mainnet':STATE_VIEW,
+ 'base':'0xa3c0c9b65bad0b08107aa264b0f3db444b867a71',
+}
 BALANCER_VAULT='0xba1333333333a1ba1108e8412f11850a5c319ba9'
 
 USDC='0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
 ETH='0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
 CATALOG=Path(__file__).with_name('amm-catalog.json')
 FACTORIES={'0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f':'Uniswap v2','0xc0aee478e3658e2610c5f7a4a2e1777ce9e4f2ac':'SushiSwap v2','0x115934131916c8b277dd010ee02de363c09d037c':'ShibaSwap v2'}
+FACTORIES_BY_NETWORK={
+ 'mainnet':FACTORIES,
+ 'base':{
+  '0x8909dc15e40173ff4699343b6eb8132c65e18ec6':'Uniswap v2',
+  '0x71524b4f93c58fcbf659783284e38825f0622859':'SushiSwap v2',
+  '0x02a84c1b3bbd7401a5f7fa98a384ebc70bb5749e':'PancakeSwap v2',
+ },
+}
 
 # These FXSwap fees can change after Pyth report delivery; plain getters do not model it.
 # Source: crates/market/src/curve_crypto/yb_policy.rs::REVIEWED_POOLS.
@@ -61,10 +74,10 @@ def v4_key(candidate):
     return tokens
 
 
-def v4_state(candidate,answers):
+def v4_state(candidate,answers,state_view=STATE_VIEW):
     v4_key(candidate);pool_id=bytes.fromhex(candidate['address'][2:])
-    ok,raw=answers.get((STATE_VIEW,selector('getSlot0(bytes32)')+pool_id),(False,b''))
-    lok,lraw=answers.get((STATE_VIEW,selector('getLiquidity(bytes32)')+pool_id),(False,b''))
+    ok,raw=answers.get((state_view,selector('getSlot0(bytes32)')+pool_id),(False,b''))
+    lok,lraw=answers.get((state_view,selector('getLiquidity(bytes32)')+pool_id),(False,b''))
     if not ok or len(raw)<128 or not lok or len(lraw)<32:raise ValueError('v4_state_unavailable')
     sqrt=int.from_bytes(raw[:32],'big');liquidity=int.from_bytes(lraw[:32],'big')
     protocol=int.from_bytes(raw[64:96],'big');lp=int.from_bytes(raw[96:128],'big')
@@ -85,12 +98,14 @@ def abi_array(raw,index):
 def collect_markers(metadata,prices,pairs,block_number,block_hash,workdir,network='mainnet'):
     cfg=networks.get(network)
     usdc=cfg['usdc'].lower();weth=cfg.get('weth',WETH).lower();usd_dec=int(metadata[usdc]['decimals']) if usdc in metadata else 6
+    state_view=STATE_VIEW_BY_NETWORK.get(network,STATE_VIEW)
+    factories=FACTORIES_BY_NETWORK.get(network,FACTORIES)
     # mainnet keeps the root frozen survey; other chains load config/<network>/amm-catalog.json.
     catalog_path=CATALOG if network=='mainnet' else networks.config_dir(network)/'amm-catalog.json'
     workdir=Path(workdir);workdir.mkdir(parents=True,exist_ok=True)
     unavailable=lambda reason:{'status':'unavailable','reason':reason,'block':block_number,'block_hash':block_hash}
     result={p['id']:unavailable('No verified AMM in surveyed venues') for p in pairs}
-    evidence=[];deadline=time.monotonic()+25
+    evidence=[];error_detail=None;deadline=time.monotonic()+25
     def rpc(url,method,params,evidence):
         remaining=deadline-time.monotonic()
         if remaining<=0:raise TimeoutError('amm_collection_budget')
@@ -139,7 +154,7 @@ def collect_markers(metadata,prices,pairs,block_number,block_hash,workdir,networ
             sigs=[('token0()',()),('token1()',())]
             if c['kind']=='v4':
                 v4_key(c)
-                calls += [(STATE_VIEW,selector('getSlot0(bytes32)')+bytes.fromhex(a[2:])),(STATE_VIEW,selector('getLiquidity(bytes32)')+bytes.fromhex(a[2:]))]
+                calls += [(state_view,selector('getSlot0(bytes32)')+bytes.fromhex(a[2:])),(state_view,selector('getLiquidity(bytes32)')+bytes.fromhex(a[2:]))]
                 continue
             if c['kind']=='weighted-v3':
                 calls += [(BALANCER_VAULT,data('getPoolTokenInfo(address)',a)),(BALANCER_VAULT,data('getStaticSwapFeePercentage(address)',a)),(BALANCER_VAULT,data('getHooksConfig(address)',a)),(a,data('getNormalizedWeights()'))]
@@ -179,7 +194,7 @@ def collect_markers(metadata,prices,pairs,block_number,block_hash,workdir,networ
             try:
                 base=reference['base_token'];coins=v4_key(reference);i=coins.index(base);quote=coins[1-i]
                 if quote!=usdc:continue
-                sqrt,_,_=v4_state(reference,answers)
+                sqrt,_,_=v4_state(reference,answers,state_view)
                 derived_rates[base]=spot_v3(sqrt,decimals[coins[0]],decimals[coins[1]],i)
             except (ValueError,KeyError,TypeError):continue
         prepared=[];calls=[]
@@ -208,7 +223,7 @@ def collect_markers(metadata,prices,pairs,block_number,block_hash,workdir,networ
             try:
                 c=item['candidate'];a=c['address'];coins=item['coins'];i=item['i'];j=item['j'];base=item['base'];quote=item['quote'];kind=c['kind'];qr=rate(quote)
                 if kind=='v4':
-                    sqrt,liquidity,fees=v4_state(c,answers)
+                    sqrt,liquidity,fees=v4_state(c,answers,state_view)
                     mid=spot_v3(sqrt,decimals[coins[0]],decimals[coins[1]],i)*qr
                     fee=max(fees);bid=mid*(1-fees[i]);ask=mid/(1-fees[j])
                     amounts=[liquidity*2**96//sqrt,liquidity*sqrt//2**96]
@@ -227,7 +242,7 @@ def collect_markers(metadata,prices,pairs,block_number,block_hash,workdir,networ
                     fee_method='Vault raw balances and static swap fee; normalized weights; STANDARD tokens only; no hooks or token rates.'
                 elif kind=='v2':
                     factory=address(a,'factory()')
-                    if factory not in FACTORIES:continue
+                    if factory not in factories:continue
                     raw=get(a,'getReserves()')
                     if not raw or len(raw)<96:continue
                     reserves=[int.from_bytes(raw[n:n+32],'big') for n in [0,32]]
@@ -235,7 +250,7 @@ def collect_markers(metadata,prices,pairs,block_number,block_hash,workdir,networ
                     mid=spot_v2(*reserves,decimals[coins[0]],decimals[coins[1]],i)*qr
                     fee=Fraction(3,1000);bid,ask=fee_band(mid,fee)
                     amounts=reserves;fee_method='Verified canonical v2 factory: fixed 0.30% swap fee'
-                    venue=FACTORIES[factory]
+                    venue=factories[factory]
                 elif kind=='v3':
                     raw=get(a,'slot0()');fee_raw=integer(a,'fee()');liquidity=integer(a,'liquidity()')
                     if not raw or not liquidity or fee_raw is None or not 0<=fee_raw<1000000:continue
@@ -269,7 +284,7 @@ def collect_markers(metadata,prices,pairs,block_number,block_hash,workdir,networ
                     if tr is None:raise ValueError('missing_tvl_reference')
                     tvl+=Fraction(amount,10**decimals[t])*tr
                 if tvl<=0 or mid<=0:continue
-                marker={'status':'available','pool':a,'pool_address':a,'venue':venue,'pool_kind':kind,'base_token':base,'quote_token':quote,'base_symbol':metadata.get(base,{}).get('symbol',item['pair']['base_symbol']),'quote_symbol':token_symbol(quote),'mid_usdc_equivalent':text(mid),'bid_usdc_equivalent':text(bid),'ask_usdc_equivalent':text(ask),'fee_bps':text(fee*10000),'bid_fee_bps':text((fees[i] if kind=='v4' else fee)*10000),'ask_fee_bps':text((fees[j] if kind=='v4' else fee)*10000),'liquidity_usd':text(tvl),'liquidity_usdc_equivalent':text(tvl),'block':block_number,'block_hash':block_hash,'method':fee_method,'quote_reference_source':('Verified same-block Uniswap v4 apxUSD/USDC spot' if quote in derived_rates else 'CoW reference'),'inventory_valuation':('Pool spot for base token without CoW reference' if rate(base) is None else 'CoW reference; v4 uses active virtual reserves'),'normalization':'Pool quote normalized using quote_reference_source; pool fee only, no gas, transfer taxes or trade-size quote','ranking':'Highest surveyed 24h trading volume among verified supported pools; live spread breaks ties; inventory fallback if volume unavailable','volume_24h_usd':c.get('volume_24h_usd',0),'activity_observed_at':c.get('observed_at',catalog.get('survey',{}).get(item['pair']['id'],{}).get('observed_at',catalog['discovered_at'])),'discovery_source':c['source'],'catalog_discovered_at':c.get('observed_at',catalog.get('survey',{}).get(item['pair']['id'],{}).get('observed_at',catalog['discovered_at'])),'surveyed_pool_count':len(catalog['pairs'].get(item['pair']['id'],[])),'coverage':'Surveyed v2, v3, Curve, verified hookless static-fee v4 and STANDARD-token Balancer v3 weighted pools', 'survey':catalog.get('survey',{}).get(item['pair']['id'],{})}
+                marker={'status':'available','pool':a,'pool_address':a,'venue':venue,'pool_kind':kind,'base_token':base,'quote_token':quote,'base_symbol':metadata.get(base,{}).get('symbol',item['pair']['base_symbol']),'quote_symbol':token_symbol(quote),'mid_usdc_equivalent':text(mid),'bid_usdc_equivalent':text(bid),'ask_usdc_equivalent':text(ask),'fee_bps':text(fee*10000),'bid_fee_bps':text((fees[i] if kind=='v4' else fee)*10000),'ask_fee_bps':text((fees[j] if kind=='v4' else fee)*10000),'liquidity_usd':text(tvl),'liquidity_usdc_equivalent':text(tvl),'block':block_number,'block_hash':block_hash,'method':fee_method,'quote_reference_source':(f'Verified same-block Uniswap v4 {token_symbol(quote)}/USDC spot' if quote in derived_rates else 'CoW reference'),'inventory_valuation':('Pool spot for base token without CoW reference' if rate(base) is None else 'CoW reference; v4 uses active virtual reserves'),'normalization':'Pool quote normalized using quote_reference_source; pool fee only, no gas, transfer taxes or trade-size quote','ranking':'Highest surveyed 24h trading volume among verified supported pools; live spread breaks ties; inventory fallback if volume unavailable','volume_24h_usd':c.get('volume_24h_usd',0),'activity_observed_at':c.get('observed_at',catalog.get('survey',{}).get(item['pair']['id'],{}).get('observed_at',catalog['discovered_at'])),'discovery_source':c['source'],'catalog_discovered_at':c.get('observed_at',catalog.get('survey',{}).get(item['pair']['id'],{}).get('observed_at',catalog['discovered_at'])),'surveyed_pool_count':len(catalog['pairs'].get(item['pair']['id'],[])),'coverage':'Surveyed v2, v3, Curve, verified hookless static-fee v4 and STANDARD-token Balancer v3 weighted pools', 'survey':catalog.get('survey',{}).get(item['pair']['id'],{})}
                 markers[item['pair']['id']].append(marker)
             except (ValueError,ZeroDivisionError,TypeError,KeyError):continue
         for pid,options in markers.items():
@@ -285,6 +300,8 @@ def collect_markers(metadata,prices,pairs,block_number,block_hash,workdir,networ
         end=rpc(url,'eth_getBlockByNumber',[pin,False],evidence)
         if end['hash'].lower()!=block_hash.lower():raise ValueError('pool_state_reorg')
     except Exception as error:
+        error_detail=type(error).__name__+(f': {str(error)[:160]}' if str(error) else '')
+        print(f'[amm:{network}] marker collection failed: {error_detail}',file=sys.stderr,flush=True)
         result={p['id']:unavailable('AMM state unavailable') for p in pairs}
-    (workdir/'amm-markers.json').write_text(json.dumps({'markers':result,'rpc_evidence':evidence},indent=2)+'\n')
+    (workdir/'amm-markers.json').write_text(json.dumps({'markers':result,'rpc_evidence':evidence,'error':error_detail},indent=2)+'\n')
     return result
