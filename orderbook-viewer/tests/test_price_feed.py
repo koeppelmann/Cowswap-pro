@@ -430,6 +430,30 @@ class PriceFeedTests(unittest.TestCase):
             self.assertEqual(len(arb_eth['trades']), 1)
             self.assertEqual(arb_eth['trades'][0]['t'], now_ms - 28_000)
 
+        # FlashLoanRouter emits Settlement(realSolver) alongside GPv2Settlement's Settlement(FLASHLOAN_ROUTER);
+        # _ingest_logs must always pick realSolver regardless of log order and overwrite prior router addr on rescan.
+        real_solver = '0xbee162fa5ae892be74f3f3e01c23da89adbccccc'
+        txh = '0x' + '55' * 32
+        trade_lg = mk_log(base_usdc, price_feed.NATIVE_ETH, 1500 * 10**6, 10**18, latest - 5, 0x76, ts_sec)
+        trade_lg['address'] = price_feed.SETTLEMENT
+        trade_lg['transactionHash'] = txh
+        flr_settle = {'address': price_feed.FLASHLOAN_ROUTER, 'transactionHash': txh,
+                      'topics': [price_feed.SETTLE_TOPIC, '0x' + real_solver[2:].rjust(64, '0')]}
+        gpv2_settle = {'address': price_feed.SETTLEMENT, 'transactionHash': txh,
+                       'topics': [price_feed.SETTLE_TOPIC, '0x' + price_feed.FLASHLOAN_ROUTER[2:].rjust(64, '0')]}
+        for ordered in ([flr_settle, gpv2_settle, trade_lg], [gpv2_settle, flr_settle, trade_lg]):
+            nt, sn, bu, bts = [], set(), {}, {}
+            price_feed._ingest_logs(ordered, nt, sn, bu, bts, decode_fn=lambda lg: price_feed._decode_trade(
+                lg, base_cfg['token_by_addr'], base_cfg['stables'], base_cfg['eth_quotes']))
+            self.assertEqual(len(nt), 1)
+            self.assertEqual(nt[0]['solverAddr'], real_solver)
+            # Rescanning an existing trade previously stamped with FLASHLOAN_ROUTER upgrades it to real_solver
+            uid = nt[0]['uid']
+            existing = {'uid': uid, 'solverAddr': price_feed.FLASHLOAN_ROUTER}
+            price_feed._ingest_logs(ordered, [], {uid}, {uid: existing}, {}, decode_fn=lambda lg: price_feed._decode_trade(
+                lg, base_cfg['token_by_addr'], base_cfg['stables'], base_cfg['eth_quotes']))
+            self.assertEqual(existing['solverAddr'], real_solver)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -486,7 +486,7 @@
         }
         const bCex=fmtBench('CEX',s.exec,cexP,s.side),bUni=fmtBench('Uni',s.exec,oncP,s.side);
         const benches=[bCex,bUni].filter(Boolean);
-        const solverName=escHtml(s.solver||'unknown');
+        const solverName=escHtml(s.solver||(s.solverAddr?short(s.solverAddr):'unknown'));
         const solverTag='<span style="color:#a0a0ab">Solver</span> '+solverName;
         const lines=[line1,line2];
         let footMeta=tfmt(s.t);
