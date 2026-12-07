@@ -263,7 +263,7 @@
     if(settleData&&Array.isArray(settleData.trades)&&tmax!=null){
       const lo=Math.min(tmin,tmax),hi=Math.max(tmin,tmax);
       const win=settleData.trades.filter(s=>s.t>=lo&&s.t<=hi&&Number.isFinite(s.exec));
-      const ssize=v=>Math.max(8,Math.min(40,Math.sqrt(Math.max(v,1))/6));
+      const ssize=v=>Math.max(4,Math.min(20,Math.sqrt(Math.max(v,1))/12));
       const vfmt=v=>v>=1000?'$'+(v/1000).toFixed(v>=10000?0:1)+'k':'$'+Math.round(v);
       const tfmt=t=>new Date(t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});
       for(const [sd,c,fc] of [['buy','#77c9a6','rgba(119,201,166,0.5)'],['sell','#dc9a94','rgba(220,154,148,0.45)']]){
@@ -316,6 +316,13 @@
   }
   function startPricePoll(){if(pricePollTimer)return;pollPrice();pricePollTimer=setInterval(pollPrice,1500);}
   function stopPricePoll(){if(pricePollTimer){clearInterval(pricePollTimer);pricePollTimer=null;}}
+  function toggleFullscreen(){
+    const panel=document.querySelector('.chart-panel');if(!panel)return;
+    const on=panel.classList.toggle('fullscreen');
+    document.body.classList.toggle('chart-fs',on);
+    const b=$('fullscreen');if(b){b.textContent=on?'⤡':'⤢';b.setAttribute('aria-pressed',on);}
+    requestAnimationFrame(()=>{if($('chart').data)render();});   // #chart (flex:1) now fills the viewport
+  }
   // Live views: only the shared PRICE axis is user-zoomable. A zoom just sets the half-width of the
   // window; renderLive keeps it centered on the current Uniswap mid and rescales the depth axis to
   // that window, so the mid stays centered and the depth axis is consistent at every zoom level.
@@ -603,6 +610,9 @@
     $('pair').addEventListener('change',selectPair);bindTokenPicker();
     if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;livePriceHalf=null;if($('priceRangeFilter'))$('priceRangeFilter').hidden=viewMode==='depth';if(viewMode==='depth')stopPricePoll();else startPricePoll();render();});
     if($('priceRange'))$('priceRange').addEventListener('change',()=>{priceRange=$('priceRange').value;livePriceHalf=null;if(viewMode!=='depth')pollPrice();});
+    if($('fullscreen'))$('fullscreen').addEventListener('click',toggleFullscreen);
+    document.addEventListener('keydown',e=>{if(e.key==='Escape'&&document.querySelector('.chart-panel.fullscreen'))toggleFullscreen();});
+    let fsRT;window.addEventListener('resize',()=>{if(document.querySelector('.chart-panel.fullscreen')){clearTimeout(fsRT);fsRT=setTimeout(()=>{if($('chart').data)render();},130);}});
     $('market').addEventListener('change',()=>{livePriceHalf=null;resetSelection();render();updateURL();});
     $('showUnfunded').addEventListener('change',()=>{bookView=null;highlightOrder(null);renderTable();});
     $('orderSearch').addEventListener('input',()=>{bookView=null;renderTable();});
