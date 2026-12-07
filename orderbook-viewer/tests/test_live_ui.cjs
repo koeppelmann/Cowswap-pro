@@ -16,7 +16,7 @@ function harness() {
     dataset: {}, children: [],
     classList: {toggle() {}, add() {}, remove() {}},
     parentElement: {classList: {toggle() {}, add() {}, remove() {}}},
-    value: '', textContent: '', title: '', hidden: false, inert: false, checked: false,
+    value: '', textContent: '', title: '', hidden: false, inert: false, checked: false, disabled: false,
     options: [], style: {}, layout: {shapes: [], annotations: []},
     _fullLayout: {
       xaxis: {d2p: v => (v - 1000) / 10, _length: 500},
@@ -24,11 +24,12 @@ function harness() {
     },
     data: [],
     addEventListener() {},
+    setAttribute() {},
     contains() { return false; },
-    replaceChildren() { this.options = []; this.children = []; },
-    append(...o) { this.options.push(...o); this.children.push(...o); if (!this.value && o[0] && o[0].value) this.value = o[0].value; },
+    replaceChildren(...o) { this.options = [...o]; this.children = [...o]; this.textContent = o.map(x => x.textContent || '').join(''); },
+    append(...o) { this.options.push(...o); this.children.push(...o); this.textContent = this.children.map(x => x.textContent || '').join(''); if (!this.value && o[0] && o[0].value) this.value = o[0].value; },
     querySelector() { return {textContent: ''}; },
-    closest() { return {classList: {toggle() {}, remove() {}}}; },
+    closest() { return {classList: {toggle() {}, remove() {}}, title: ''}; },
   });
   const document = {
     hidden: false,
@@ -84,7 +85,7 @@ function harness() {
   updateVisibleCount = () => {};
   bindChartHandlers = () => {};
   window.test = {
-    loadNetwork, pollSnapshot, pollPrice, renderLive, handleLiveZoom, highlightOrder, priceSeriesLines, escHtml, ensureBandPanel,
+    loadNetwork, pollSnapshot, pollPrice, renderLive, handleLiveZoom, highlightOrder, priceSeriesLines, escHtml, ensureBandPanel, updateLiveChrome,
     setState(s) {
       if ('NET' in s) NET = s.NET;
       if ('data' in s) data = s.data;
@@ -99,6 +100,7 @@ function harness() {
       if ('lastSnapshotId' in s) lastSnapshotId = s.lastSnapshotId;
       if ('livePriceRange' in s) livePriceRange = s.livePriceRange;
       if ('liveCommonCache' in s) liveCommonCache = s.liveCommonCache;
+      if ('liveLegendVis' in s) liveLegendVis = s.liveLegendVis;
     },
     getState: () => ({viewMode, priceRange, lastSnapshotId, livePriceRange, commonCalls: window.__commonCalls || 0}),
   };
@@ -269,6 +271,10 @@ test('escHtml escapes markup and index.html preserves settlements/fullscreen con
   assert.doesNotMatch(html, /script-src[^;]*unsafe-inline/);
   assert.match(html, /id="fillTop"/);
   assert.match(html, /id="fillColor"/);
+  assert.match(html, /id="bandBtn"/);
+  assert.match(html, /id="liveKeyStrip"/);
+  assert.match(html, /id="chartTitle"/);
+  assert.match(html, /id="chartHint"/);
   assert.match(html, /id="fullscreen"/);
 });
 
@@ -304,14 +310,17 @@ test('CEX band renders translucent ±bps ribbon in htime & vtime and clearly dif
   const bandH = chart.data.find(t => t.meta && t.meta.cexBand);
   assert.ok(bandH);
   assert.equal(bandH.fill, 'toself');
+  assert.equal(bandH.line.dash, undefined); // clean solid thin border, no dotted noise
   assert.equal(bandH.x.length, 4);
   assert.ok(Math.abs(bandH.y[0] - 2001) < 1e-6); // +5 bps
   assert.ok(Math.abs(bandH.y[2] - 1999) < 1e-6); // -5 bps
   const dots = chart.data.find(t => t.name === 'Buy fills');
-  assert.deepEqual([...dots.marker.opacity], [1, 0.12]);
+  assert.deepEqual([...dots.marker.opacity], [1, 0.24]);
   const whiskers = chart.data.filter(t => t.meta && t.meta.wh);
-  assert.equal(whiskers.length, 2); // split into in-band (0.65) and out-of-band (0.10)
-  assert.deepEqual([...whiskers.map(w => w.opacity)].sort(), [0.1, 0.65]);
+  assert.equal(whiskers.length, 2); // split into in-band (0.65) and out-of-band (0.18)
+  assert.deepEqual([...whiskers.map(w => w.opacity)].sort(), [0.18, 0.65]);
+  assert.equal(h.context.document.getElementById('bandBtnVal').textContent, '±5 bps');
+  assert.match(h.context.document.getElementById('liveFillStats').textContent, /1 in ±5 bps/);
 
   // Verify orientation swap in vtime
   h.api.setState({viewMode: 'vtime'});
@@ -320,6 +329,88 @@ test('CEX band renders translucent ±bps ribbon in htime & vtime and clearly dif
   assert.ok(bandV);
   assert.ok(Math.abs(bandV.x[0] - 2001) < 1e-6);
   assert.equal(bandV.y[0], asOf - 60_000);
+});
+
+test('zero-visible-depth hides bogus depth ticks and shows off-screen best quote callouts in htime and vtime', () => {
+  const h = harness();
+  const asOf = 2_000_000_000_000;
+  const ethBook = {pairs: [{id: 'eth', base_symbol: 'ETH', modes: {enriched: {normalized_orders: []}}}], metadata: {}};
+  h.nodes.set('pair', Object.assign(h.context.document.getElementById('pair'), {value: 'eth'}));
+  // Default renderCommon has bid=1995, ask=2005, Bids trace at x=1995.
+  // Zoom strictly between bid and ask: [1997, 2003] -> 0 visible depth, both quotes off-screen.
+  h.api.setState({
+    NET: mainnet, data: ethBook, viewMode: 'htime', priceRange: '1h',
+    livePriceRange: [1997, 2003],
+    priceData: {as_of: asOf, cex: [{t: asOf - 60_000, p: 2000}, {t: asOf, p: 2001}], onchain: [{t: asOf - 60_000, p: 2000.9}], latest: {cex: 2001, onchain: 2000.9}},
+  });
+  h.api.renderLive();
+  let layout = h.reactCalls.at(-1).layout;
+  assert.equal(layout.xaxis2.showticklabels, false);
+  assert.equal(layout.xaxis2.title.text, '');
+  assert.equal(layout.yaxis.showgrid, true);
+  assert.equal(layout.yaxis.gridcolor, layout.xaxis.gridcolor);
+  const hAnn = layout.annotations;
+  assert.ok(hAnn.some(a => a.name === 'live-offscreen-ask' && a.text.startsWith('↑ Best ask')));
+  assert.ok(hAnn.some(a => a.name === 'live-offscreen-bid' && a.text.startsWith('↓ Best bid')));
+  assert.ok(hAnn.some(a => a.name === 'live-ref' && a.text.includes('CoW ref')));
+  assert.ok(hAnn.some(a => a.name === 'live-now-cex' && a.text.includes('CEX')));
+  // Uni is within 0.1 of CEX (out of 6 span = 1.6% < 6.5%), so Uni pill is suppressed to avoid overlap
+  assert.equal(hAnn.some(a => a.name === 'live-now-uni'), false);
+
+  // Switch to vtime: off-screen callouts use left/right arrows; depth axis (yaxis2) hidden
+  h.api.setState({viewMode: 'vtime'});
+  h.api.renderLive({reuseCommon: true});
+  layout = h.reactCalls.at(-1).layout;
+  assert.equal(layout.yaxis2.showticklabels, false);
+  assert.equal(layout.xaxis.showgrid, true);
+  assert.equal(layout.xaxis.gridcolor, layout.yaxis.gridcolor);
+  assert.ok(layout.annotations.some(a => a.name === 'live-offscreen-ask' && a.text.endsWith('→')));
+  assert.ok(layout.annotations.some(a => a.name === 'live-offscreen-bid' && a.text.startsWith('← Best bid')));
+
+  // Zoom out to include bid=1995 and ask=2005: depth ticks appear and off-screen callouts disappear
+  h.api.setState({viewMode: 'htime', livePriceRange: [1990, 2010]});
+  h.api.renderLive({reuseCommon: true});
+  layout = h.reactCalls.at(-1).layout;
+  assert.ok(Array.isArray(layout.xaxis2.tickvals) && layout.xaxis2.tickvals.length > 0);
+  assert.equal(layout.xaxis2.title.text, 'Depth · $');
+  assert.equal(layout.annotations.some(a => a.name === 'live-offscreen-ask'), false);
+  assert.equal(layout.annotations.some(a => a.name === 'live-offscreen-bid'), false);
+});
+
+test('live chrome updates title, AMM disabled state, orientation-accurate fill key, and footer hint, and restores Depth chrome', () => {
+  const h = harness();
+  const asOf = 2_000_000_000_000;
+  const ethBook = {pairs: [{id: 'eth', base_symbol: 'ETH', modes: {enriched: {normalized_orders: []}}}], metadata: {}};
+  h.nodes.set('pair', Object.assign(h.context.document.getElementById('pair'), {value: 'eth'}));
+  h.api.setState({
+    NET: mainnet, data: ethBook, viewMode: 'htime', priceRange: '1h',
+    priceData: {as_of: asOf, cex: [{t: asOf - 60_000, p: 2000}, {t: asOf, p: 2001}], onchain: [{t: asOf - 60_000, p: 2005}]},
+  });
+  h.api.renderLive();
+  assert.equal(h.context.document.getElementById('chartTitle').textContent, 'Live price & depth');
+  assert.equal(h.context.document.getElementById('amm').disabled, true);
+  assert.equal(h.context.document.getElementById('liveKeyStrip').hidden, false);
+  assert.equal(h.context.document.getElementById('bandBtn').hidden, false);
+  assert.match(h.context.document.getElementById('chartHint').textContent, /Click a fill ↗ CoW Explorer/);
+  assert.equal(h.context.document.getElementById('liveFillKey').textContent, '●Limit (size = vol)─Exec│Price improvement');
+
+  // vtime flips exec/improvement glyphs
+  h.api.setState({viewMode: 'vtime'});
+  h.api.renderLive({reuseCommon: true});
+  assert.equal(h.context.document.getElementById('liveFillKey').textContent, '●Limit (size = vol)│Exec─Price improvement');
+
+  // Hidden Uniswap mid suppresses Uni now-pill
+  h.api.setState({liveLegendVis: {'Uniswap mid': 'legendonly'}});
+  h.api.renderLive({reuseCommon: true});
+  assert.equal(h.reactCalls.at(-1).layout.annotations.some(a => a.name === 'live-now-uni'), false);
+
+  // Depth mode restores exact original chrome
+  h.api.updateLiveChrome(false);
+  assert.equal(h.context.document.getElementById('chartTitle').textContent, 'Market depth');
+  assert.equal(h.context.document.getElementById('amm').disabled, false);
+  assert.equal(h.context.document.getElementById('liveKeyStrip').hidden, true);
+  assert.equal(h.context.document.getElementById('bandBtn').hidden, true);
+  assert.match(h.context.document.getElementById('chartHint').textContent, /Click a point for order details/);
 });
 
 test('ensureBandPanel mounts inside fullscreenElement or .chart-panel so it stays visible in fullscreen', () => {
