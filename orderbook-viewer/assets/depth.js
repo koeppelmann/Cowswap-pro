@@ -5,6 +5,7 @@
   // Multichain: all book/status/refresh fetches are prefixed with the selected network
   // (books live at <network>/…); explorer/swap links use that network's chain context.
   let NET=null,networkEpoch=0,networkController=null,transitioning=false,networkManifest=[],networkSummaries={};
+  let viewMode='depth',priceData=null,pricePollTimer=null;
   const FALLBACK_NET={key:'mainnet',label:'Ethereum',slug:'mainnet',chain_id:1,cow_explorer:'',token_explorer:'https://etherscan.io'};
   const api=(p,net=NET)=>(net?net.key+'/':'')+p;
   // Solana mints/accounts are case-sensitive base58 but the pipeline lowercases them; the
@@ -79,7 +80,8 @@
     $('networkPicker').addEventListener('click',e=>{if(e.target===$('networkPicker')){const r=e.target.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.target.close();}});
   }
   function updateURL(){const url=new URL(location.href);url.search='';if(NET)url.searchParams.set('chain',NET.key);url.searchParams.set('token',pair().id);if($('market').value!=='all')url.searchParams.set('quote',data.metadata[$('market').value].symbol);history.replaceState(null,'',url);}
-  function selectPair(){renderTokenPicker();userViewport=null;const p=pair();renderConversions();$('window').value='quotes';$('depth').querySelector('[value=base]').textContent=p.base_symbol;$('reference').textContent=p.reference_available===false?'—':money(p.reference_usdc_equivalent);$('reference').title=p.reference_available===false?'Reference unavailable in latest auction':p.reference_usdc_equivalent+' USDC-equivalent per '+p.base_symbol;resetSelection();markets();if(p.default_quote&&[...$('market').options].some(o=>o.value===p.default_quote))$('market').value=p.default_quote;render();updateURL();}
+  function selectPair(){renderTokenPicker();userViewport=null;const p=pair();renderConversions();$('window').value='quotes';$('depth').querySelector('[value=base]').textContent=p.base_symbol;$('reference').textContent=p.reference_available===false?'—':money(p.reference_usdc_equivalent);$('reference').title=p.reference_available===false?'Reference unavailable in latest auction':p.reference_usdc_equivalent+' USDC-equivalent per '+p.base_symbol;resetSelection();markets();if(p.default_quote&&[...$('market').options].some(o=>o.value===p.default_quote))$('market').value=p.default_quote;updateViewToggle();render();updateURL();}
+  function updateViewToggle(){const el=$('viewModeFilter');if(!el)return;const canLive=livePair();el.hidden=!canLive;if(!canLive&&viewMode!=='depth'){viewMode='depth';$('viewMode').value='depth';stopPricePoll();}else if(canLive&&viewMode!=='depth'){startPricePoll();}}
   function renderConversions(){const entries=pair().conversions||[];$('conversionPanel').hidden=!entries.length;$('conversions').replaceChildren();for(const c of entries){const tr=cells($('conversions'),[c.symbol,fmt(c.eth_per_token,10),c.source?'Reference ⓘ':'—']);tr.title=c.source||'';tr.children[2].title=c.source||'';}}
   function resetSelection(){selectedTwap=null;$('takeOrder').hidden=false;$('detailTitle').textContent='Selected order';CowProTakeUI.clearOrder();bookView=null;selectedUid=null;$('orderDetail').hidden=true;$('orderSearch').value='';}
   function markets() {
@@ -196,7 +198,62 @@
     if(/^0x[0-9a-f]{64}$/i.test(row.creation_tx||''))link(row.creation_url||tokenExplorer(row.creation_tx),'Registration ↗');
     const note=document.createElement('span');note.className='twap-scope';note.textContent='Scheduled flow · not funded order-book depth';note.title='A TWAP is a schedule of future swaps, not resting order-book liquidity. Swaps can expire or run short of funds, so execution is not guaranteed.';root.append(note);updateTwapTimes();
   }
+  // ── Live price views (mainnet ETH/$) ───────────────────────────────────────
+  // Two time-series orientations of the live price, sharing the order-book depth profile:
+  //  • htime — time flows left→right, price is vertical, the depth chart rotated 90° on the right.
+  //  • vtime — price is horizontal (as in the depth chart), time flows bottom→top ("moves up").
+  // Price comes from the same-origin feed price/eth.json (CEX median 1s + Uniswap mid per block).
+  function livePair(){return Boolean(NET&&NET.key==='mainnet'&&data&&data.pairs.some(p=>p.id==='eth')&&pair().id==='eth');}
+  function liveDepthSides(){
+    const mode=current(),rows=mode.normalized_orders;
+    const quoteUSD=r=>Number(r.allocated_quote_atoms)/10**data.metadata[r.quote_token].decimals*Number(mode.quote_usdc_equivalent_rates[r.quote_token]);
+    const side=s=>{const ordered=rows.filter(r=>r.side===s&&BigInt(r.allocated_base_atoms)>0n&&quoteUSD(r)>=1).sort((a,b)=>(Number(a.normalized_price)-Number(b.normalized_price))*(s==='bid'?-1:1));const px=[],cu=[];let cum=0;for(const r of ordered){px.push(Number(r.normalized_price));cu.push(cum);cum+=quoteUSD(r);px.push(Number(r.normalized_price));cu.push(cum);}return {px,cu};};
+    return {bid:side('bid'),ask:side('ask')};
+  }
+  function renderLive(){
+    const horizontal=viewMode==='htime';
+    const cex=(priceData&&priceData.cex)||[],onc=(priceData&&priceData.onchain)||[];
+    const dep=liveDepthSides();
+    const ref=pair().reference_available!==false?Number(pair().reference_usdc_equivalent):(cex.length?cex[cex.length-1].p:1);
+    const prices=[...cex.map(d=>d.p),...onc.map(d=>d.p)].filter(Number.isFinite);
+    let pmin=prices.length?Math.min(...prices):ref*0.995,pmax=prices.length?Math.max(...prices):ref*1.005;
+    if(!(pmax>pmin)){pmin=ref*0.995;pmax=ref*1.005;}
+    const pad=Math.max((pmax-pmin)*0.2,ref*0.0006);pmin-=pad;pmax+=pad;
+    const cexC='#e8c46a',uniC='#8bb5f0',bidC='#77c9a6',askC='#dc9a94',bidF='rgba(119,201,166,0.13)',askF='rgba(220,154,148,0.12)';
+    const traces=[];
+    for(const [s,color,fill] of [['bid',bidC,bidF],['ask',askC,askF]]){
+      const d=dep[s];if(!d.px.length)continue;
+      traces.push(horizontal
+        ?{type:'scatter',mode:'lines',x:d.cu,y:d.px,xaxis:'x2',yaxis:'y',line:{color,width:1.3},fill:'tozerox',fillcolor:fill,name:s==='bid'?'Bids':'Asks',legendgroup:'depth',hovertemplate:(s==='bid'?'Bids':'Asks')+' $%{x:,.0f} up to $%{y:.2f}<extra></extra>'}
+        :{type:'scatter',mode:'lines',x:d.px,y:d.cu,xaxis:'x',yaxis:'y2',line:{color,width:1.3},fill:'tozeroy',fillcolor:fill,name:s==='bid'?'Bids':'Asks',legendgroup:'depth',hovertemplate:(s==='bid'?'Bids':'Asks')+' $%{y:,.0f} at $%{x:.2f}<extra></extra>'});
+    }
+    const line=(pts,color,name,step)=>{if(!pts.length)return;const T=pts.map(d=>d.t),P=pts.map(d=>d.p);
+      traces.push(horizontal
+        ?{type:'scatter',mode:'lines',x:T,y:P,xaxis:'x',yaxis:'y',line:{color,width:1.8,shape:step?'hv':'linear'},name,hovertemplate:name+' $%{y:.2f}<extra></extra>'}
+        :{type:'scatter',mode:'lines',x:P,y:T,xaxis:'x',yaxis:'y',line:{color,width:1.8,shape:step?'vh':'linear'},name,hovertemplate:name+' $%{x:.2f}<extra></extra>'});};
+    line(onc,uniC,'Uniswap mid',true);
+    line(cex,cexC,'CEX median',false);
+    const last=cex.length?cex[cex.length-1]:null;
+    if(last)traces.push(horizontal
+      ?{type:'scatter',mode:'markers',x:[last.t],y:[last.p],xaxis:'x',yaxis:'y',marker:{color:cexC,size:8,line:{color:'#101012',width:1.5}},showlegend:false,hovertemplate:'now $%{y:.2f}<extra></extra>'}
+      :{type:'scatter',mode:'markers',x:[last.p],y:[last.t],xaxis:'x',yaxis:'y',marker:{color:cexC,size:8,line:{color:'#101012',width:1.5}},showlegend:false,hovertemplate:'now $%{x:.2f}<extra></extra>'});
+    const ax={gridcolor:'#222229',zeroline:false,color:'#9a9aa6'};
+    const priceAx={...ax,range:[pmin,pmax],title:{text:'ETH · $',font:{size:11}},tickprefix:'$'};
+    const timeAx={...ax,type:'date',title:{text:horizontal?'time →':'time ↑',font:{size:11}}};
+    const depthAx={...ax,title:{text:'depth $',font:{size:11}},rangemode:'tozero'};
+    const layout=horizontal
+      ?{xaxis:{...timeAx,domain:[0,0.80],anchor:'y'},xaxis2:{...depthAx,domain:[0.82,1],anchor:'y'},yaxis:{...priceAx,domain:[0,1],anchor:'x'}}
+      :{xaxis:{...priceAx,domain:[0,1],anchor:'y2'},yaxis:{...timeAx,domain:[0.23,1],anchor:'x',autorange:'reversed'},yaxis2:{...depthAx,domain:[0,0.19],anchor:'x'}};
+    Plotly.react('chart',traces,{paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:chartHeight(),margin:{l:66,r:18,t:38,b:48},legend:{orientation:'h',x:0,y:1.1,font:{size:11}},hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11}},...layout},{displayModeBar:false,responsive:true});
+  }
+  async function pollPrice(){
+    try{const r=await fetch('price/eth.json',{cache:'no-store'});if(r.ok)priceData=await r.json();}catch{}
+    if(viewMode!=='depth'&&livePair())renderLive();
+  }
+  function startPricePoll(){if(pricePollTimer)return;pollPrice();pricePollTimer=setInterval(pollPrice,1500);}
+  function stopPricePoll(){if(pricePollTimer){clearInterval(pricePollTimer);pricePollTimer=null;}}
   function render({preserveViewport=false}={}) {
+    if(viewMode!=='depth'&&livePair()){renderLive();return;}
     const previous=preserveViewport?$('chart').layout:null;
     const viewport=previous?{x:previous.xaxis.range?.slice(),y:previous.yaxis.range?.slice(),tickvals:previous.yaxis.tickvals?.slice(),ticktext:previous.yaxis.ticktext?.slice()}:null;
     const mode=current(),rows=mode.normalized_orders.filter(r=>$('market').value==='all'||r.quote_token===$('market').value),base=$('depth').value==='base',log=$('volumeScale').value==='log',twaps=renderTwaps(),hasReference=pair().reference_available!==false,ref=hasReference?Number(pair().reference_usdc_equivalent):(twaps.length?Number(twaps[0].normalized_price):1);
@@ -453,6 +510,7 @@
     document.querySelector('main').addEventListener('click',event=>{if(transitioning&&event.target!==sel){event.preventDefault();event.stopImmediatePropagation();}},true);
     $('pair').title='Funded order count and buy/sell volume (USDC-equivalent) for each asset’s default quote view. Buy/Sell include remaining scheduled TWAP flow on their side; the TWAPs column is the separate schedule count.';
     $('pair').addEventListener('change',selectPair);bindTokenPicker();
+    if($('viewMode'))$('viewMode').addEventListener('change',()=>{viewMode=$('viewMode').value;if(viewMode==='depth')stopPricePoll();else startPricePoll();render();});
     $('market').addEventListener('change',()=>{resetSelection();render();updateURL();});
     $('showUnfunded').addEventListener('change',()=>{bookView=null;highlightOrder(null);renderTable();});
     $('orderSearch').addEventListener('input',()=>{bookView=null;renderTable();});

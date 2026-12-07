@@ -78,6 +78,9 @@ def main():
         [sys.executable, '-u', str(APP / 'service.py'), '--root', str(root)],
         [sys.executable, '-u', str(APP / 'http_server.py'), '--bind', args.bind,
          '--port', str(args.port), '--directory', str(site), '--cache-root', str(root)],
+        # Live ETH/USD price feed (CEX median + Uniswap mid) → public/price/eth.json,
+        # served same-origin at /pro/price/eth.json for the time-series views.
+        [sys.executable, '-u', str(APP / 'price_feed.py'), '--public', str(root / 'public')],
     ]
     children = []
     result = 0
