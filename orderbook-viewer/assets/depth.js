@@ -445,7 +445,40 @@
       const tfmt=t=>wideWin
         ?new Date(t).toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})
         :new Date(t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});
-      const bps=(a,b)=>b?((a-b)/b*1e4>=0?'+':'')+((a-b)/b*1e4).toFixed(0)+' bps':'—';
+      const fmtMag=a=>a>=100?(a/100).toFixed(a>=1000?1:2)+'%':(a+(a===1?' bp':' bps'));
+      const fmtBench=(label,exec,ref,side)=>{
+        if(!ref||!Number.isFinite(ref))return null;
+        const r=Math.round((side==='buy'?(ref-exec):(exec-ref))/ref*1e4);
+        if(r===0)return '<span style="color:#a0a0ab">at '+label+'</span>';
+        const clr=r>0?'#8bd4b5':'#e5aaa4';
+        return '<span style="color:'+clr+'">'+fmtMag(Math.abs(r))+(r>0?' better':' worse')+'</span> <span style="color:#a0a0ab">than '+label+'</span>';
+      };
+      const fmtTooltip=(s,tokSym,cexP,oncP)=>{
+        const isBuy=s.side==='buy',sideClr=isBuy?'#8bd4b5':'#e8ada8',qSym=escHtml(s.quote||'');
+        const line1='<b style="color:'+sideClr+'">'+(isBuy?'Buy ':'Sell ')+vfmt(s.vol)+' '+tokSym+'</b>'+(qSym?' <span style="color:#a0a0ab">'+(isBuy?'with ':'for ')+qSym+'</span>':'');
+        let line2='Filled <b>'+money(s.exec)+'</b>';
+        if(s.limit!=null){
+          const r=Math.round((isBuy?(s.limit-s.exec):(s.exec-s.limit))/s.exec*1e4);
+          if(r===0)line2+=' <span style="color:#a0a0ab">· at limit</span>';
+          else line2+=' <span style="color:#a0a0ab">· limit '+money(s.limit)+' ·</span> <span style="color:'+(r>0?'#8bd4b5':'#e5aaa4')+'">'+fmtMag(Math.abs(r))+(r>0?' better':' worse')+'</span>';
+        }
+        const bCex=fmtBench('CEX',s.exec,cexP,s.side),bUni=fmtBench('Uni',s.exec,oncP,s.side);
+        const benches=[bCex,bUni].filter(Boolean);
+        const solverName=escHtml(s.solver||'unknown');
+        const solverTag='<span style="color:#a0a0ab">Solver</span> '+solverName;
+        const lines=[line1,line2];
+        let footMeta=tfmt(s.t);
+        if(benches.length===2){
+          lines.push(benches.join(' <span style="color:#70707c">·</span> '));
+          footMeta='Solver '+solverName+' · '+footMeta;
+        }else if(benches.length===1){
+          lines.push(benches[0]+' <span style="color:#70707c">·</span> '+solverTag);
+        }else{
+          lines.push(solverTag);
+        }
+        lines.push('<span style="color:#8f8f9c">'+footMeta+' · Click ↗ CoW Explorer</span>');
+        return lines.join('<br>');
+      };
       const nearP=(arr,t,maxDiff)=>{if(!arr||!arr.length)return null;let best=arr[0],bd=Math.abs(arr[0].t-t);for(const d of arr){const dd=Math.abs(d.t-t);if(dd<bd){bd=dd;best=d;}}return bd<=maxDiff?best.p:null;};
       const nearHist=(rows,t,maxDiff)=>{if(!rows||!rows.length)return null;let best=rows[0],bd=Math.abs(rows[0][0]-t);for(const d of rows){const dd=Math.abs(d[0]-t);if(dd<bd){bd=dd;best=d;}}return bd<=maxDiff?best[1]:null;};
       const cexA=(priceData&&priceData.cex)||[],oncA=(priceData&&priceData.onchain)||[],histD1=(histData&&histData.d1)||[];
@@ -483,12 +516,10 @@
         settleTr.push({x:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).x),y:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).y),
           xaxis:'x',yaxis:'y',mode:'markers',name:label,legendgroup:grp,meta:{settle:true},
           marker:{size:fs.map(s=>ssize(s.vol)),color:fc,opacity:fs.map(bandBase),line:{color:c,width:1.4}},
-          customdata:fs.map(s=>{const imp=s.limit==null?null:(s.side==='buy'?(s.limit-s.exec)/s.exec*1e4:(s.exec-s.limit)/s.exec*1e4);const tokSym=escHtml(liveTokenSym());
-            return [(s.side==='buy'?'Buy ':'Sell ')+tokSym,vfmt(s.vol),money(s.exec),s.limit==null?'—':money(s.limit),
-              imp==null?'':(imp>=0?'+':'')+imp.toFixed(0)+' bps',tfmt(s.t),s.uid,
-              bps(s.exec,oncAt(s.t)),bps(s.exec,cexAt(s.t)),s.side==='buy'?(escHtml(s.quote)+' → '+tokSym):(tokSym+' → '+escHtml(s.quote)),escHtml(s.solver||'unknown')];}),
-          hovertemplate:'<b>%{customdata[0]}</b> · %{customdata[9]} · %{customdata[1]}<br>exec %{customdata[2]} · limit %{customdata[3]} (%{customdata[4]} vs limit)'+
-            '<br>vs Uniswap mid %{customdata[7]} · vs CEX %{customdata[8]}<br>solver %{customdata[10]}<br><span style="color:#9a9aa6">%{customdata[5]} · click ↗ Explorer</span><extra></extra>'});
+          customdata:fs.map(s=>{const tokSym=escHtml(liveTokenSym());
+            const cexP=cexAt(s.t),oncP=oncAt(s.t);
+            return [fmtTooltip(s,tokSym,cexP,oncP),'','','','','',s.uid];}),
+          hovertemplate:'%{customdata[0]}<extra></extra>'});
       }
     }
     updateLiveFillStrip(horizontal,shownFills,totalFills,inBandShown,inBandTotal);
@@ -577,7 +608,7 @@
     const ch=chartHeight(),topM=horizontal?(mobile?78:64):(mobile?52:40),botM=48,plotH=Math.max(180,ch-topM-botM);
     const legendY=1+(horizontal?(mobile?46:38):10)/plotH;
     const uirev=viewMode+'|'+(livePairId()||'eth')+'|'+priceRange;
-    const plotted=Plotly.react('chart',allTraces,{uirevision:uirev,paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:ch,margin:{l:mobile?54:72,r:horizontal?22:(mobile?44:56),t:topM,b:botM},legend:{orientation:'h',x:0,y:legendY,yanchor:'bottom',font:{size:mobile?9.5:11},tracegroupgap:mobile?8:12,itemclick:'toggle',itemdoubleclick:'toggleothers'},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11},namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,annotations,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d','select2d','lasso2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-'+(livePairId()||'eth')+'-live'}});
+    const plotted=Plotly.react('chart',allTraces,{uirevision:uirev,paper_bgcolor:'#101012',plot_bgcolor:'#101012',font:{color:'#b7b7c1',family:'Inter,Arial,sans-serif',size:11},height:ch,margin:{l:mobile?54:72,r:horizontal?22:(mobile?44:56),t:topM,b:botM},legend:{orientation:'h',x:0,y:legendY,yanchor:'bottom',font:{size:mobile?9.5:11},tracegroupgap:mobile?8:12,itemclick:'toggle',itemdoubleclick:'toggleothers'},dragmode:'zoom',hovermode:'closest',hoverlabel:{bgcolor:'#1c1d23',bordercolor:'#474853',font:{color:'#eeeef1',size:11,family:'Inter,Arial,sans-serif'},align:'left',namelength:0},modebar:{color:'#797984',activecolor:'#c4d6fa',bgcolor:'#101013'},shapes,annotations,...layout},{responsive:true,displaylogo:false,scrollZoom:true,displayModeBar:'hover',modeBarButtonsToRemove:['autoScale2d','zoomIn2d','zoomOut2d','select2d','lasso2d'],toImageButtonOptions:{format:'svg',filename:'cowpro-'+(livePairId()||'eth')+'-live'}});
     updateVisibleCount(priceRng);
     Promise.resolve(plotted).then(()=>{bindChartHandlers($('chart'));wireCexBandLegend($('chart'));});
   }
