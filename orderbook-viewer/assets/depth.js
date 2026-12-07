@@ -205,9 +205,9 @@
   // Price comes from the same-origin feed price/eth.json (CEX median 1s + Uniswap mid per block).
   function livePair(){return Boolean(NET&&NET.key==='mainnet'&&data&&data.pairs.some(p=>p.id==='eth')&&pair().id==='eth');}
   function liveDepthSides(){
-    const mode=current(),rows=mode.normalized_orders;
+    const mode=current(),rows=mode.normalized_orders.filter(r=>$('market').value==='all'||r.quote_token===$('market').value);
     const quoteUSD=r=>Number(r.allocated_quote_atoms)/10**data.metadata[r.quote_token].decimals*Number(mode.quote_usdc_equivalent_rates[r.quote_token]);
-    const side=s=>{const ordered=rows.filter(r=>r.side===s&&BigInt(r.allocated_base_atoms)>0n&&quoteUSD(r)>=1).sort((a,b)=>(Number(a.normalized_price)-Number(b.normalized_price))*(s==='bid'?-1:1));const px=[],cu=[];let cum=0;for(const r of ordered){px.push(Number(r.normalized_price));cu.push(cum);cum+=quoteUSD(r);px.push(Number(r.normalized_price));cu.push(cum);}return {px,cu};};
+    const side=s=>{const ordered=rows.filter(r=>r.side===s&&BigInt(r.allocated_base_atoms)>0n&&quoteUSD(r)>=1).sort((a,b)=>(Number(a.normalized_price)-Number(b.normalized_price))*(s==='bid'?-1:1));const px=[],cu=[];let cum=0;for(const r of ordered){px.push(Number(r.normalized_price));cu.push(cum);cum+=quoteUSD(r);px.push(Number(r.normalized_price));cu.push(cum);}return {px,cu,best:ordered.length?Number(ordered[0].normalized_price):null};};
     return {bid:side('bid'),ask:side('ask')};
   }
   function renderLive(){
@@ -216,9 +216,19 @@
     const dep=liveDepthSides();
     const ref=pair().reference_available!==false?Number(pair().reference_usdc_equivalent):(cex.length?cex[cex.length-1].p:1);
     const prices=[...cex.map(d=>d.p),...onc.map(d=>d.p)].filter(Number.isFinite);
+    // Shared price axis: union of the live-price extent and the depth window, so the rotated
+    // depth near the spread lines up with the price line instead of sitting off-screen.
     let pmin=prices.length?Math.min(...prices):ref*0.995,pmax=prices.length?Math.max(...prices):ref*1.005;
     if(!(pmax>pmin)){pmin=ref*0.995;pmax=ref*1.005;}
-    const pad=Math.max((pmax-pmin)*0.2,ref*0.0006);pmin-=pad;pmax+=pad;
+    const bid=dep.bid.best,ask=dep.ask.best,center=bid!=null&&ask!=null?(bid+ask)/2:bid??ask??ref;
+    let win=null;const w=$('window')?$('window').value:'quotes';
+    if(w==='reference')win=[center*.9,center*1.1];else if(w==='close')win=[center*.95,center*1.05];
+    else if(w==='quotes'){const q=[bid,ask].filter(v=>v!=null);if(q.length)win=[Math.min(...q),Math.max(...q)];}
+    if(win){pmin=Math.min(pmin,win[0]);pmax=Math.max(pmax,win[1]);}
+    const pad=Math.max((pmax-pmin)*0.08,ref*0.0006);pmin-=pad;pmax+=pad;
+    // Size the depth axis to only the depth visible within the price window (not the whole-book cumulative).
+    let dmax=0;for(const s of ['bid','ask']){const d=dep[s];for(let i=0;i<d.px.length;i++)if(d.px[i]>=pmin&&d.px[i]<=pmax&&d.cu[i]>dmax)dmax=d.cu[i];}
+    if(!(dmax>0))dmax=1;dmax*=1.08;
     const cexC='#e8c46a',uniC='#8bb5f0',bidC='#77c9a6',askC='#dc9a94',bidF='rgba(119,201,166,0.13)',askF='rgba(220,154,148,0.12)';
     const traces=[];
     for(const [s,color,fill] of [['bid',bidC,bidF],['ask',askC,askF]]){
@@ -240,7 +250,7 @@
     const ax={gridcolor:'#222229',zeroline:false,color:'#9a9aa6'};
     const priceAx={...ax,range:[pmin,pmax],title:{text:'ETH · $',font:{size:11}},tickprefix:'$'};
     const timeAx={...ax,type:'date',title:{text:horizontal?'time →':'time ↑',font:{size:11}}};
-    const depthAx={...ax,title:{text:'depth $',font:{size:11}},rangemode:'tozero'};
+    const depthAx={...ax,title:{text:'depth $',font:{size:11}},range:[0,dmax],autorange:false,tickprefix:'$'};
     const layout=horizontal
       ?{xaxis:{...timeAx,domain:[0,0.80],anchor:'y'},xaxis2:{...depthAx,domain:[0.82,1],anchor:'y'},yaxis:{...priceAx,domain:[0,1],anchor:'x'}}
       :{xaxis:{...priceAx,domain:[0,1],anchor:'y2'},yaxis:{...timeAx,domain:[0.23,1],anchor:'x',autorange:'reversed'},yaxis2:{...depthAx,domain:[0,0.19],anchor:'x'}};
