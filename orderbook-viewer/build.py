@@ -1,5 +1,5 @@
 """Build a fresh public depth book from one captured auction and canonical state."""
-import hashlib,json,re,time
+import hashlib,json,re,sys,time,urllib.request
 from fractions import Fraction
 from pathlib import Path
 from allocator import build_depth,text,ETH,WETH,USDC,STABLES
@@ -13,13 +13,56 @@ BASE=Path(__file__).parent/'config'/'mainnet'/'book.json'
 
 def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 
-# USD-stable symbols without "USD" in the ticker. Combined with a "USD" substring test,
-# this folds a chain's many stablecoins into the quote set so stable-vs-stable pairs are
-# not surfaced as bases (yield-bearing sDAI is intentionally excluded, like mainnet).
-STABLE_SYMBOLS={'DAI','GHO','FRAX','LUSD','MIM','DOLA','TUSD','GUSD'}
+# Explicit set of 1:1 USD-pegged stablecoin symbols so dynamic networks fold extra pegged
+# stables into quotes without swallowing yield-bearing USD vaults (stUSDS, sUSDS, sUSDe,
+# scrvUSD, syrupUSDC, USDY, wUSDM, sfrxUSD, apxUSD, apyUSD) or non-stable tokens with
+# "USD" in their ticker.
+STABLE_SYMBOLS={
+    'USDC','USDC.E','USDBC','USDC.B','USDT','USDT0','USD₮0','USDT.E',
+    'DAI','DAI.E','WXDAI','XDAI','USDS','USDE','PYUSD','CRVUSD','FRXUSD',
+    'GHO','FRAX','LUSD','MIM','DOLA','TUSD','GUSD','BUSD','RLUSD','USDG',
+    'USDP','FDUSD','CUSD','EUSD','USD0','USDD','SUSD','MUSD','USR','ZUSD','AUSD',
+}
 def looks_stable(symbol):
-    u=(symbol or '').upper()
-    return 'USD' in u or u in STABLE_SYMBOLS
+    u=(symbol or '').strip().upper()
+    return u in STABLE_SYMBOLS
+
+DEXSCREENER_TOKENS='https://api.dexscreener.com/latest/dex/tokens/'
+DEXSCREENER_CHAINS={1:'ethereum',56:'bsc',100:'gnosischain',137:'polygon',8453:'base',42161:'arbitrum',43114:'avalanche',59144:'linea'}
+EVM_REF_SANITY_MIN_USD=50000.0
+EVM_REF_MIN_LIQ_USD=5000.0
+
+def dexscreener_prices(addresses,chain_id):
+    """Best-effort batched external price + max pool liquidity check for dynamic EVM chains.
+    Returns {addr_lower: (median_or_top_price_usd, max_liquidity_usd)} on success, or None on
+    transport/HTTP failure so callers can fail open cleanly without breaking offline builds."""
+    chain=DEXSCREENER_CHAINS.get(chain_id)
+    addrs=sorted({a.lower() for a in addresses})
+    if not chain or not addrs:return None
+    out={a:(None,0.0) for a in addrs}
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for offset in range(0,len(addrs),30):
+        chunk=addrs[offset:offset+30]
+        try:
+            req=urllib.request.Request(DEXSCREENER_TOKENS+','.join(chunk),headers={'User-Agent':'cowpro-orderbook-viewer/1.0','Accept':'application/json'})
+            with opener.open(req,timeout=6) as response:
+                raw=response.read(4*1024*1024+1)
+            if len(raw)>4*1024*1024:return None
+            payload=json.loads(raw)
+        except Exception as error:
+            print(f'[build] dexscreener sanity skipped (chain {chain_id}): {type(error).__name__}',file=sys.stderr,flush=True)
+            return None
+        for pair in payload.get('pairs') or []:
+            if pair.get('chainId')!=chain:continue
+            base=(pair.get('baseToken') or {}).get('address','').lower()
+            if base not in out:continue
+            liq=float((pair.get('liquidity') or {}).get('usd') or 0)
+            try:px=float(pair['priceUsd']) if pair.get('priceUsd') is not None else None
+            except (ValueError,TypeError):px=None
+            prev_px,prev_liq=out[base]
+            if liq>=prev_liq and px and px>0:out[base]=(px,liq)
+            elif liq>prev_liq:out[base]=(prev_px,liq)
+    return out
 
 def slugify(symbol,address,seen):
     base=re.sub(r'[^a-z0-9]','',symbol.lower()) or 'tok'
@@ -30,21 +73,45 @@ def slugify(symbol,address,seen):
         i+=1;slug=base+address[2:6]+str(i)
     seen.add(slug);return slug
 
-def derive_pairs(orders,metadata,stables,prices,limit=50):
+def derive_pairs(orders,metadata,stables,prices,limit=50,*,groups=None,usdc=USDC):
     """Non-mainnet networks have no curated book: rank every non-stable token that
     trades against a stable by its funded USD-equivalent size and expose the top ones
     as base pairs. Symbol/decimals come from the same-block on-chain reads. 'eth' is
     reserved so a token symboled 'ETH' can't collide with the mainnet family id."""
     meta={a.lower():v for a,v in metadata.items()}
     stables={s.lower() for s in stables}
+    usdc=usdc.lower()
+    usd_denom=prices.get(usdc,0)*(10**int(meta[usdc]['decimals'])) if usdc in meta and prices.get(usdc,0)>0 else 0
+    cap=None
+    if groups is not None:
+        cap={}
+        for g in groups:
+            if g.get('balance_atoms') is None or g.get('allowance_atoms') is None:continue
+            cap[(g['owner'].lower(),g['sell_token'].lower())]=min(int(g['balance_atoms']),int(g['allowance_atoms']))
     size={}
     for o in orders:
+        if o.get('invalidated') is True or o.get('valid_at_reference') is False:continue
+        if int(o.get('feeAmount',0) or 0)!=0 or o.get('sellTokenBalance','erc20')!='erc20':continue
+        if o.get('funding_condition','none') not in ('none','unconditional','',None):continue
         s,b=o['sellToken'].lower(),o['buyToken'].lower()
         if (s in stables)==(b in stables):continue
         base,stable=(b,s) if s in stables else (s,b)
         if base not in meta or prices.get(base,0)<=0 or stable not in meta:continue
-        stable_rem=int(o['remaining_sell_atoms'] if stable==s else o['remaining_buy_atoms'])
-        size[base]=size.get(base,0.0)+stable_rem/10**int(meta[stable]['decimals'])
+        rem_sell=int(o['remaining_sell_atoms']);rem_buy=int(o['remaining_buy_atoms'])
+        if rem_sell<=0 or rem_buy<=0:continue
+        if cap is not None:
+            owner=(o.get('owner') or '').lower()
+            avail=cap.get((owner,s),0)
+            if avail<=0 or (not o.get('partiallyFillable',True) and avail<rem_sell):continue
+            alloc_sell=min(rem_sell,avail)
+            stable_atoms=alloc_sell if stable==s else rem_buy*alloc_sell//rem_sell
+        else:
+            stable_atoms=rem_sell if stable==s else rem_buy
+        if usd_denom and prices.get(stable,0)>0:
+            usd_val=stable_atoms*prices[stable]/usd_denom
+        else:
+            usd_val=stable_atoms/10**int(meta[stable]['decimals'])
+        size[base]=size.get(base,0.0)+usd_val
     ranked=sorted((b for b,usd in size.items() if usd>=1.0),key=lambda b:-size[b])[:limit]
     pairs=[];seen={'eth'}
     for base in ranked:
@@ -108,7 +175,7 @@ def build_snapshot(work,*,source_dir=None,funding_dir=None,network='mainnet'):
         # rather than publishing a near-empty book. (A genuinely limit-order-free auction has no
         # selected orders to begin with, so TWAP-only networks are unaffected.)
         assert not (state['orders'] and not orders), 'all limit orders filtered — transient read failure'
-        template={'metadata':{},'pairs':derive_pairs(orders,state['metadata'],stables,prices)}
+        template={'metadata':{},'pairs':derive_pairs(orders,state['metadata'],stables,prices,groups=state['groups'],usdc=usdc)}
     metadata={**template.get('metadata',{}),**state['metadata']}
     # TWAP overlay: active TWAP parents are discovered per chainId from CoW's
     # programmatic-orders index and revalidated on-chain (ComposableCoW + the TWAP
@@ -168,6 +235,25 @@ def build_snapshot(work,*,source_dir=None,funding_dir=None,network='mainnet'):
         if family:p['conversions']=details
         pairs.append(p)
     if fam:assert pairs and pairs[0]['id']=='eth'
+    # Reference-price sanity on dynamic EVM networks: spoofed/illiquid tokens (e.g. a
+    # fake ICP on BNB priced at $77k in an empty pool) can turn one sell order into a
+    # $874M phantom. For any non-mainnet EVM pair with >$50k estimated sell volume, cross-
+    # check against DexScreener in one batched call; drop the reference if no liquid pool
+    # exists (<$5k liquidity) or the liquid price disagrees by >50x.
+    if network!='mainnet' and cfg.get('evm',True) and cfg.get('chain_id') in DEXSCREENER_CHAINS:
+        suspects=[]
+        for p in pairs:
+            if p.get('reference_available') is False:continue
+            ref_val=float(p['reference_usdc_equivalent'])
+            sell_est=sum(int(o['allocated_base_atoms'])/10**int(p['base_decimals'])*ref_val for o in p['modes']['enriched']['normalized_orders'] if o['side']=='ask' and int(o['allocated_sell_atoms'])>0)
+            if sell_est>=EVM_REF_SANITY_MIN_USD:suspects.append((p,ref_val))
+        if suspects:
+            checked=dexscreener_prices([p['base_token'] for p,_ in suspects],cfg['chain_id'])
+            if checked is not None:
+                for p,ref_val in suspects:
+                    ext_px,max_liq=checked.get(p['base_token'].lower(),(None,0.0))
+                    if max_liq<EVM_REF_MIN_LIQ_USD or not ext_px or not (ext_px/50<=ref_val<=ext_px*50):
+                        p['reference_available']=False;p['reference_usdc_equivalent']='1'
     # Attach schedules to their pairs (all networks). Isolate like the collector: a
     # normalize-side error degrades to no schedules rather than stalling the whole book
     # refresh (validate_snapshot would else reject a partially-attached book). Mainnet
@@ -185,18 +271,34 @@ def build_snapshot(work,*,source_dir=None,funding_dir=None,network='mainnet'):
     else:
         markers={}
     for pair in pairs:
-        pair['amm_marker']=markers.get(pair['id'],{'status':'unavailable','reason':'AMM snapshot unavailable' if cfg['amm'] else 'AMM survey not configured for this network','block':state['reference_state']['block_number'],'block_hash':state['block_hash']})
-    # Per-network summary for the network picker: funded buy/sell volume (the same
-    # allocated-USD the token picker shows per pair, totalled), unique limit-order count,
-    # and active TWAP parents. Cross-base orders can count on both sides (rare: most trade
-    # a base against a stable), so these are indicative network totals.
-    buy_vol=sell_vol=0.0;seen_twap=set()
+        if pair['id'] in markers:
+            pair['amm_marker']=markers[pair['id']]
+        elif 'amm_marker' not in pair:
+            pair['amm_marker']={'status':'unavailable','reason':'AMM snapshot unavailable' if cfg['amm'] else 'AMM survey not configured for this network','block':state['reference_state']['block_number'],'block_hash':state['block_hash']}
+    # Per-network summary for the network picker: funded buy/sell volume (USDC-equivalent),
+    # capped per (owner, sell_token) wallet capacity across pairs so a single wallet bidding
+    # with one USDC balance across many tokens is not counted once per pair.
+    wallet_cap={(g['owner'].lower(),g['sell_token'].lower()):min(int(g['balance_atoms']),int(g['allowance_atoms'])) for g in groups}
+    buy_by_key={};sell_by_key={};key_usd_rate={}
     for p in pairs:
         emode=p['modes']['enriched'];pref=float(p['reference_usdc_equivalent']) if p.get('reference_available') is not False else None;qrates=emode['quote_usdc_equivalent_rates']
         for o in emode['normalized_orders']:
             if int(o['allocated_sell_atoms'])<=0:continue
-            if o['side']=='bid':buy_vol+=int(o['allocated_quote_atoms'])/10**int(metadata[o['quote_token']]['decimals'])*float(qrates.get(o['quote_token'],0) or 0)
-            elif pref is not None:sell_vol+=int(o['allocated_base_atoms'])/10**int(p['base_decimals'])*pref
+            owner=o['owner'].lower()
+            if o['side']=='bid':
+                q=o['quote_token'].lower();qdec=int(metadata[q]['decimals']);qr=float(qrates.get(q,0) or 0)
+                k=(owner,q);buy_by_key[k]=buy_by_key.get(k,0)+int(o['allocated_quote_atoms'])
+                key_usd_rate[k]=qr/10**qdec
+            elif pref is not None:
+                bt=o['base_token'].lower();bdec=int(p['base_decimals'])
+                k=(owner,bt);sell_by_key[k]=sell_by_key.get(k,0)+int(o['allocated_actual_base_atoms'] if o.get('allocated_actual_base_atoms') is not None else o['allocated_base_atoms'])
+                actual_dec=int(metadata[bt]['decimals']) if bt in metadata else bdec
+                conv=float(o.get('base_conversion',1) or 1)
+                key_usd_rate[k]=pref*conv/10**actual_dec
+    buy_vol=sum(min(atoms,wallet_cap.get(k,atoms))*key_usd_rate[k] for k,atoms in buy_by_key.items())
+    sell_vol=sum(min(atoms,wallet_cap.get(k,atoms))*key_usd_rate[k] for k,atoms in sell_by_key.items())
+    seen_twap=set()
+    for p in pairs:
         # Add scheduled TWAP flow (remaining, reference-valued) on its side, deduped by parent id
         # so a schedule projected onto more than one pair counts once.
         for t in p.get('twap_schedules',[]):

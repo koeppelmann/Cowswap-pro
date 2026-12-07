@@ -92,7 +92,10 @@ def selector(signature):
     return function_selector(signature)
 
 def symbol_value(raw):
-    if len(raw)==32:return raw.rstrip(b'\0').decode()
+    if len(raw)==32:
+        value=raw.rstrip(b'\0').decode()
+        assert 0<len(value)<=32 and all(ord(c)>=32 for c in value)
+        return value
     assert len(raw)>=64 and int.from_bytes(raw[:32],'big')==32
     size=int.from_bytes(raw[32:64],'big');assert 0<size<=64 and len(raw)>=64+size
     value=raw[64:64+size].decode();assert all(ord(c)>=32 for c in value);return value
@@ -141,7 +144,7 @@ def read_funding(source_dir,outdir,network='mainnet'):
         calls.extend([(token,simple('70a08231',owner)),(token,simple('dd62ed3e',owner,RELAYER))]);labels.extend([('balance',(owner,token)),('allowance',(owner,token))])
     for token in tokens:
         calls.extend([(token,simple('313ce567')),(token,simple('95d89b41'))]);labels.extend([('decimals',token),('symbol',token)])
-        if token in CONVERSIONS:
+        if cfg['eth_family'] and token in CONVERSIONS:
             sig,arg,_,_=CONVERSIONS[token];calls.append((token,selector(sig)+(word(arg)if arg is not None else b'')));labels.append(('conversion',token))
     # Calls per multicall. Smaller batches help public nodes that reject/time out on
     # large pinned-block eth_call payloads (set batch_size per network); mainnet's node
@@ -176,7 +179,7 @@ def read_funding(source_dir,outdir,network='mainnet'):
         groups.append({'owner':owner,'sell_token':token,'group_id':owner+':'+token,'read_success':ok,'balance_atoms':str(int.from_bytes(mapping[('balance',(owner,token))],'big'))if ok else None,'allowance_atoms':str(int.from_bytes(mapping[('allowance',(owner,token))],'big'))if ok else None})
     for o in orders:
         raw=mapping[('fill',o['uid'])];assert len(raw)==32;executed=int.from_bytes(raw,'big');sell,buy=remaining(o,executed)
-        o.update(historical_executed_atoms=str(executed),remaining_sell_atoms=sell,remaining_buy_atoms=buy,funding_condition='pre_interaction'if o['pre_interaction_count']or o['post_interaction_count']else'none',invalidated=executed==2**256-1,valid_at_reference=int(o['validFrom'])<=timestamp<=int(o['validTo']))
+        o.update(historical_executed_atoms=str(executed),remaining_sell_atoms=sell,remaining_buy_atoms=buy,funding_condition='pre_interaction'if o['pre_interaction_count']else'post_interaction'if o['post_interaction_count']else'none',invalidated=executed==2**256-1,valid_at_reference=int(o['validFrom'])<=timestamp<=int(o['validTo']))
     metadata={NATIVE:{'symbol':cfg['native_symbol'],'decimals':18,'source':'native_asset_identity'}}
     for token in tokens:
         if ('decimals',token)in mapping and ('symbol',token)in mapping:
