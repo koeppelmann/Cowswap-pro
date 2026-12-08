@@ -139,7 +139,7 @@ class PriceFeedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              patch.object(price_feed, '_settlement_logs', side_effect=fake_logs), \
              patch.object(price_feed, '_block_time_ms', side_effect=RuntimeError('rpc slow')), \
-             patch.object(price_feed, '_order_limit', side_effect=fake_limit):
+             patch.object(price_feed, '_order_info', side_effect=fake_limit):
             out_path = Path(td) / 'eth-settlements.json'
             # Step 1: captures recent 1h head + first backward burst, prunes 26h trade, still backfilling
             still_going = price_feed.step_settlements(
@@ -171,7 +171,7 @@ class PriceFeedTests(unittest.TestCase):
 
         # Verify _backfill_limits prioritizes largest trade volume first
         order = []
-        with patch.object(price_feed, '_order_limit', side_effect=lambda u, s, d, bdec=18, q_usd=1.0: (order.append(u), 2000.0)[1]):
+        with patch.object(price_feed, '_order_info', side_effect=lambda u, s, d, bdec=18, q_usd=1.0: (order.append(u), (2000.0, 0, None))[1]):
             price_feed._backfill_limits([
                 {'uid': 'small', 'side': 'buy', 'vol': 100, 'dec': 6},
                 {'uid': 'huge', 'side': 'sell', 'vol': 500_000, 'dec': 6},
@@ -298,7 +298,7 @@ class PriceFeedTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td, \
              patch.object(price_feed, '_settlement_logs', side_effect=fake_logs), \
-             patch.object(price_feed, '_order_limit', side_effect=fake_limit):
+             patch.object(price_feed, '_order_info', side_effect=fake_limit):
             out_path = Path(td) / 'eth-settlements.json'
             price_feed.step_settlements(
                 'http://rpc.invalid', now_ms, latest, [], set(), {}, {}, {'last': 0, 'earliest': 0}, {},
@@ -377,7 +377,7 @@ class PriceFeedTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td, \
              patch.object(price_feed, '_settlement_logs', side_effect=lambda _r, f, t, _tp=None: [l for l in lgs if f <= int(l['blockNumber'], 16) <= t]), \
-             patch.object(price_feed, '_order_limit', side_effect=fake_limit):
+             patch.object(price_feed, '_order_info', side_effect=fake_limit):
             out_path = Path(td) / 'base' / 'eth-settlements.json'
             price_feed.step_settlements(
                 'http://rpc.invalid', now_ms, latest, [], set(), {}, {}, {'last': 0, 'earliest': 0}, {},
@@ -420,7 +420,7 @@ class PriceFeedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              patch.object(price_feed, '_settlement_logs', side_effect=lambda _r, f, t, _tp=None: [arb_log] if f <= latest - 100 <= t else []), \
              patch.object(price_feed, '_block_time_ms', return_value=now_ms - 28_000), \
-             patch.object(price_feed, '_order_limit', return_value=1495.0):
+             patch.object(price_feed, '_order_info', return_value=(1495.0, 0, None)):
             arb_out = Path(td) / 'arbitrum' / 'eth-settlements.json'
             price_feed.step_settlements(
                 'http://rpc.invalid', now_ms, latest, [], set(), {}, {}, {'last': 0, 'earliest': 0}, {},
@@ -453,6 +453,40 @@ class PriceFeedTests(unittest.TestCase):
             price_feed._ingest_logs(ordered, [], {uid}, {uid: existing}, {}, decode_fn=lambda lg: price_feed._decode_trade(
                 lg, base_cfg['token_by_addr'], base_cfg['stables'], base_cfg['eth_quotes']))
             self.assertEqual(existing['solverAddr'], real_solver)
+
+    def test_partner_fee_parsing_and_persistence(self):
+        # Dict partnerFee (Kerberus 100 bps, Safe Wallet Swaps 70 bps)
+        self.assertEqual(
+            price_feed._parse_partner_fee(json.dumps({'appCode': 'Kerberus', 'metadata': {'partnerFee': {'volumeBps': 100}}})),
+            (100, 'Kerberus'),
+        )
+        # List partnerFee (Trust Wallet 70 bps, Jumper 2 bps + priceImprovementBps ignored as non-volume)
+        self.assertEqual(
+            price_feed._parse_partner_fee(json.dumps({'appCode': 'Trust wallet', 'metadata': {'partnerFee': [{'volumeBps': 70}]}})),
+            (70, 'Trust wallet'),
+        )
+        self.assertEqual(
+            price_feed._parse_partner_fee(json.dumps({'appCode': 'Jumper CoW', 'metadata': {'partnerFee': [{'volumeBps': 2}, {'priceImprovementBps': 9900}]}})),
+            (2, 'Jumper CoW'),
+        )
+        # No partnerFee / malformed JSON -> (0, ...)
+        self.assertEqual(price_feed._parse_partner_fee(json.dumps({'appCode': 'CoW Swap', 'metadata': {}})), (0, 'CoW Swap'))
+        self.assertEqual(price_feed._parse_partner_fee('{bad json'), (0, None))
+
+        # _order_info extracts limit, partnerBps, and appCode in one API call and _backfill_limits persists them
+        fake_order = {
+            'sellAmount': str(1498_737200), 'buyAmount': str(10**18),
+            'fullAppData': json.dumps({'appCode': 'Kerberus', 'metadata': {'partnerFee': {'volumeBps': 100}}}),
+        }
+        with patch.object(price_feed, '_get', return_value=fake_order):
+            lim, pf_bps, app = price_feed._order_info('0xabc', 'buy', 6, base_dec=18)
+        self.assertEqual((lim, pf_bps, app), (1498.7372, 100, 'Kerberus'))
+
+        # Existing trade with limit already set but missing partner_bps is backfilled without dropping limit
+        tr = {'uid': '0xabc', 'side': 'buy', 'vol': 58284, 'dec': 6, 'bdec': 18, 'limit': 1498.7372}
+        with patch.object(price_feed, '_order_info', return_value=(1498.7372, 100, 'Kerberus')):
+            price_feed._backfill_limits([tr], batch=10)
+        self.assertEqual((tr['limit'], tr['partner_bps'], tr['app']), (1498.7372, 100, 'Kerberus'))
 
 
 if __name__ == '__main__':

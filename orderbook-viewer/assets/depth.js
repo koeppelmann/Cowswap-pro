@@ -471,24 +471,37 @@
         const clr=r>0?'#8bd4b5':'#e5aaa4';
         return '<span style="color:'+clr+'">'+fmtMag(Math.abs(r))+(r>0?' better':' worse')+'</span> <span style="color:#a0a0ab">than '+label+'</span>';
       };
+      const adjPx=(p,s)=>{
+        if(p==null||!Number.isFinite(p))return p;
+        const bps=Number(s.partnerBps)||0;
+        if(!(bps>0&&bps<5000))return p;
+        const f=bps/1e4;
+        return s.side==='buy'?p*(1-f):p/(1-f);
+      };
+      const cowExec=s=>adjPx(s.exec,s),cowLim=s=>s.limit==null?null:adjPx(s.limit,s);
       const fmtTooltip=(s,tokSym,cexP,oncP)=>{
         const isBuy=s.side==='buy',sideClr=isBuy?'#8bd4b5':'#e8ada8',qSym=escHtml(s.quote||'');
+        const ex=cowExec(s),lim=cowLim(s),pBps=Number(s.partnerBps)||0;
         const baseQty=s.exec>0?s.vol/s.exec:null,quoteQty=s.quoteUsd>0?s.vol/s.quoteUsd:s.vol;
         const baseTxt=(baseQty?qfmt(baseQty):vfmt(s.vol))+' '+tokSym;
         const quoteTxt=qSym?(quoteQty?qfmt(quoteQty)+' ':'')+qSym:'';
         const usdTag=s.quoteUsd>0?' <span style="color:#7c7c89">('+vfmt(s.vol)+')</span>':'';
         const line1='<b style="color:'+sideClr+'">'+(isBuy?'Bought ':'Sold ')+baseTxt+'</b>'+(quoteTxt?' <span style="color:#a0a0ab">'+(isBuy?'with ':'for ')+quoteTxt+'</span>'+usdTag:'');
-        let line2='Filled <b>'+money(s.exec)+'</b>';
-        if(s.limit!=null){
-          const r=Math.round((isBuy?(s.limit-s.exec):(s.exec-s.limit))/s.exec*1e4);
+        let line2='Filled <b>'+money(ex)+'</b>';
+        if(lim!=null){
+          const r=Math.round((isBuy?(lim-ex):(ex-lim))/ex*1e4);
           if(r===0)line2+=' <span style="color:#a0a0ab">· at limit</span>';
-          else line2+=' <span style="color:#a0a0ab">· limit '+money(s.limit)+' (</span><span style="color:'+(r>0?'#8bd4b5':'#e5aaa4')+'">'+fmtMag(Math.abs(r))+(r>0?' better':' worse')+'</span><span style="color:#a0a0ab">)</span>';
+          else line2+=' <span style="color:#a0a0ab">· limit '+money(lim)+' (</span><span style="color:'+(r>0?'#8bd4b5':'#e5aaa4')+'">'+fmtMag(Math.abs(r))+(r>0?' better':' worse')+'</span><span style="color:#a0a0ab">)</span>';
         }
-        const bCex=fmtBench('CEX',s.exec,cexP,s.side),bUni=fmtBench('Uni',s.exec,oncP,s.side);
+        const bCex=fmtBench('CEX',ex,cexP,s.side),bUni=fmtBench('Uni',ex,oncP,s.side);
         const benches=[bCex,bUni].filter(Boolean);
         const solverName=escHtml(s.solver||(s.solverAddr?short(s.solverAddr):'unknown'));
         const solverTag='<span style="color:#a0a0ab">Solver</span> '+solverName;
         const lines=[line1,line2];
+        if(pBps>0&&pBps<5000){
+          const appLbl=s.app?escHtml(s.app)+' fee':'partner fee';
+          lines.push('<span style="color:#a0a0ab">Excl. '+fmtMag(pBps)+' '+appLbl+' · net '+money(s.exec)+'</span>');
+        }
         let footMeta=tfmt(s.t);
         if(benches.length===2){
           lines.push(benches.join(' <span style="color:#70707c">·</span> '));
@@ -525,7 +538,7 @@
       const oncAt=t=>nearP(oncA,t,120000);
       // CEX band: when active (1-50 bps), fills executed within ±bps of the CEX reference at their
       // time stay solid; fills (and their whiskers) outside the band fade while remaining legible. Off (0) -> all solid.
-      const inBand=s=>{if(!cexBandBps)return true;const m=cexAt(s.t);if(m==null)return true;return Math.abs(s.exec-m)<=m*cexBandBps/1e4;};
+      const inBand=s=>{if(!cexBandBps)return true;const m=cexAt(s.t);if(m==null)return true;return Math.abs(cowExec(s)-m)<=m*cexBandBps/1e4;};
       const bandBase=s=>inBand(s)?1:0.24;
       for(const s of win)if(inBand(s))inBandTotal++;
       const bucket=s=>{const n=(s.solver||'').toLowerCase();return /rizz/.test(n)?'Rizzolver':/fusion/.test(n)?'Dfusion':'Other';};
@@ -542,16 +555,17 @@
         const grp='settle·'+key,label=bySolver?key:(key==='buy'?'Buy fills':'Sell fills'),at=(price,t)=>horizontal?{x:t,y:price}:{x:price,y:t};
         const wxIn=[],wyIn=[],wxOut=[],wyOut=[];
         for(const s of fs){
-          if(s.limit==null)continue;
-          const a=at(s.exec,s.t),b=at(s.limit,s.t);
+          const lim=cowLim(s);
+          if(lim==null)continue;
+          const a=at(cowExec(s),s.t),b=at(lim,s.t);
           if(inBand(s)){wxIn.push(a.x,b.x,null);wyIn.push(a.y,b.y,null);}
           else{wxOut.push(a.x,b.x,null);wyOut.push(a.y,b.y,null);}
         }
         if(wxIn.length)settleTr.push({x:wxIn,y:wyIn,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.3},opacity:0.65,hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true,wh:true}});
         if(wxOut.length)settleTr.push({x:wxOut,y:wyOut,xaxis:'x',yaxis:'y',mode:'lines',line:{color:c,width:1.1},opacity:0.18,hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true,wh:true}});
-        settleTr.push({x:fs.map(s=>at(s.exec,s.t).x),y:fs.map(s=>at(s.exec,s.t).y),xaxis:'x',yaxis:'y',mode:'markers',
+        settleTr.push({x:fs.map(s=>at(cowExec(s),s.t).x),y:fs.map(s=>at(cowExec(s),s.t).y),xaxis:'x',yaxis:'y',mode:'markers',
           marker:{symbol:horizontal?'line-ew-open':'line-ns-open',size:12,color:c,opacity:fs.map(bandBase),line:{color:c,width:1.7}},hoverinfo:'skip',showlegend:false,legendgroup:grp,meta:{settle:true,deco:true}});
-        settleTr.push({x:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).x),y:fs.map(s=>at(s.limit==null?s.exec:s.limit,s.t).y),
+        settleTr.push({x:fs.map(s=>{const lim=cowLim(s);return at(lim==null?cowExec(s):lim,s.t).x;}),y:fs.map(s=>{const lim=cowLim(s);return at(lim==null?cowExec(s):lim,s.t).y;}),
           xaxis:'x',yaxis:'y',mode:'markers',name:label,legendgroup:grp,meta:{settle:true},
           marker:{size:fs.map(s=>ssize(s.vol)),color:fc,opacity:fs.map(bandBase),line:{color:c,width:1.4}},
           customdata:fs.map(s=>{const tokSym=escHtml(liveTokenSym());

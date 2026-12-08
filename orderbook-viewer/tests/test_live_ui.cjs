@@ -626,6 +626,51 @@ test('multi-token live views support WBTC/COW/LINK with per-token fetches, adapt
   assert.equal(h.api.livePair(), false);
 });
 
+test('partner-fee fills reposition to CoW execution price (ex-partner fee), snap into CEX band, and note the excluded fee', () => {
+  const h = harness();
+  const now = 2_000_000_000_000;
+  const ethBook = {pairs: [{id: 'eth', base_symbol: 'ETH', modes: {enriched: {normalized_orders: []}}}], metadata: {}};
+  h.nodes.set('pair', Object.assign(h.context.document.getElementById('pair'), {value: 'eth'}));
+  h.api.setState({
+    NET: mainnet, data: ethBook, viewMode: 'htime', priceRange: '1h', cexBandBps: 10, fillColor: 'side', fillTop: 10,
+    priceData: {
+      as_of: now,
+      cex: [{t: now - 120_000, p: 1470.50}, {t: now - 60_000, p: 1464.80}, {t: now, p: 1464.80}],
+      onchain: [],
+      latest: {cex: 1464.80, t: now},
+    },
+    settleData: {
+      trades: [
+        // Kerberus 100 bps buy: user net $1484.6657 -> CoW exec $1484.6657 * 0.99 = $1469.819 (+4.6 bps vs CEX $1470.50 -> IN ±10 bps band!)
+        {t: now - 120_000, side: 'buy', exec: 1484.6657, limit: 1498.7372, vol: 58284, quote: 'USDC', uid: '0xkerb', solver: 'Rizzolver', partnerBps: 100, app: 'Kerberus'},
+        // Safe Wallet Swaps 70 bps sell: user net $1453.57 -> CoW exec $1453.57 / 0.993 = $1463.817 (-6.7 bps vs CEX $1464.80 -> IN ±10 bps band!)
+        {t: now - 60_000, side: 'sell', exec: 1453.57, limit: 1445.0, vol: 14245, quote: 'USDT', uid: '0xsafe', solver: 'BRRRolver', partnerBps: 70, app: 'Safe Wallet Swaps'},
+      ],
+    },
+  });
+  h.api.renderLive();
+  const chart = h.context.document.getElementById('chart');
+  const buyDot = chart.data.find(t => t.name === 'Buy fills');
+  const sellDot = chart.data.find(t => t.name === 'Sell fills');
+  const buyTicks = chart.data.filter(t => t.meta && t.meta.settle && t.meta.deco && !t.meta.wh && t.legendgroup === 'settle·buy')[0];
+  const sellTicks = chart.data.filter(t => t.meta && t.meta.settle && t.meta.deco && !t.meta.wh && t.legendgroup === 'settle·sell')[0];
+  // Plotted exec ticks & limit dots shifted to CoW execution price (ex-partner fee)
+  assert.ok(Math.abs(buyTicks.y[0] - 1484.6657 * 0.99) < 0.01);
+  assert.ok(Math.abs(buyDot.y[0] - 1498.7372 * 0.99) < 0.01);
+  assert.ok(Math.abs(sellTicks.y[0] - 1453.57 / 0.993) < 0.01);
+  assert.ok(Math.abs(sellDot.y[0] - 1445.0 / 0.993) < 0.01);
+  // Both snap IN-BAND (opacity 1) instead of being wrongly faded out as -96 / -77 bps!
+  assert.equal(buyDot.marker.opacity[0], 1);
+  assert.equal(sellDot.marker.opacity[0], 1);
+  // Tooltips show adjusted CoW execution + transparent excluded partner-fee attribution
+  assert.match(buyDot.customdata[0][0], /Filled <b>\$1,469\.82<\/b>/);
+  assert.match(buyDot.customdata[0][0], /Excl\. 1\.00% Kerberus fee · net \$1,484\.67/);
+  assert.match(buyDot.customdata[0][0], /5 bps better.*than CEX/);
+  assert.match(sellDot.customdata[0][0], /Filled <b>\$1,463\.82<\/b>/);
+  assert.match(sellDot.customdata[0][0], /Excl\. 70 bps Safe Wallet Swaps fee · net \$1,453\.57/);
+  assert.match(sellDot.customdata[0][0], /7 bps worse.*than CEX/);
+});
+
 test('multi-network live views support Base ETH/cbBTC, Arbitrum ARB, and Gnosis WETH->eth feed without mainnet onchain leakage', async () => {
   const h = harness();
   const now = 2_000_000_000_000;

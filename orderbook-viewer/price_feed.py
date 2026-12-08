@@ -514,16 +514,49 @@ def _eth_usd_at(t_ms, cex_pts, d1_rows):
     return None
 
 
-def _order_limit(uid, side, dec, base_dec=18, quote_usd=1.0, api_slug='mainnet'):
-    """Signed limit price (USD per base token) for an order, from the orderbook API; None on failure."""
+def _parse_partner_fee(full_app_data):
+    """Extract (volume_bps, app_code) from CoW order fullAppData JSON. Returns (0, None) on missing/invalid data."""
+    if not full_app_data:
+        return 0, None
+    try:
+        ad = json.loads(full_app_data) if isinstance(full_app_data, str) else full_app_data
+    except Exception:
+        return 0, None
+    if not isinstance(ad, dict):
+        return 0, None
+    app = ad.get('appCode')
+    app = str(app).strip()[:48] if isinstance(app, str) and app.strip() else None
+    pf = (ad.get('metadata') or {}).get('partnerFee')
+    bps = 0
+    if isinstance(pf, dict):
+        bps = int(pf.get('volumeBps') or pf.get('bps') or 0)
+    elif isinstance(pf, list):
+        for item in pf:
+            if isinstance(item, dict):
+                bps += int(item.get('volumeBps') or item.get('bps') or 0)
+    if not (0 < bps < 5000):
+        bps = 0
+    return bps, app
+
+
+def _order_info(uid, side, dec, base_dec=18, quote_usd=1.0, api_slug='mainnet'):
+    """Fetch signed limit price (USD/base), partner volumeBps fee, and appCode in one CoW order API call."""
     try:
         o = _get(f'https://api.cow.fi/{api_slug}/api/v1/orders/' + uid, timeout=8)
         sa, ba = int(o['sellAmount']), int(o['buyAmount'])
         if side == 'sell':      # sold base -> min quote/base willing to accept
-            return _round_price(((ba / 10 ** dec) / (sa / 10 ** base_dec)) * quote_usd)
-        return _round_price(((sa / 10 ** dec) / (ba / 10 ** base_dec)) * quote_usd)   # bought base -> max quote/base
+            lim = _round_price(((ba / 10 ** dec) / (sa / 10 ** base_dec)) * quote_usd)
+        else:
+            lim = _round_price(((sa / 10 ** dec) / (ba / 10 ** base_dec)) * quote_usd)   # bought base -> max quote/base
+        pf_bps, app = _parse_partner_fee(o.get('fullAppData'))
+        return lim, pf_bps, app
     except Exception:
-        return None
+        return None, 0, None
+
+
+def _order_limit(uid, side, dec, base_dec=18, quote_usd=1.0, api_slug='mainnet'):
+    """Signed limit price (USD per base token) for an order, from the orderbook API; None on failure."""
+    return _order_info(uid, side, dec, base_dec, quote_usd, api_slug)[0]
 
 
 def _atomic_write(path, body):
@@ -652,20 +685,31 @@ def _finalize_new_trades(rpc, new_trades, settles, seen, by_uid, block_ts, lates
 
 
 def _backfill_limits(settles, batch=SETTLE_LIMIT_BATCH, api_slug='mainnet'):
-    """Fetch signed limit prices for missing trades, prioritizing largest trade volume first."""
-    missing = sorted([x for x in settles if 'limit' not in x], key=lambda x: -(x.get('vol') or 0))[:batch]
+    """Fetch signed limit prices and partner-fee metadata for unenriched trades, largest volume first."""
+    missing = sorted([x for x in settles if 'limit' not in x or 'partner_bps' not in x], key=lambda x: -(x.get('vol') or 0))[:batch]
     if not missing:
         return
     with ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
         if api_slug == 'mainnet':
-            futs = {pool.submit(_order_limit, t['uid'], t['side'], t.get('dec', 6), t.get('bdec', 18), t.get('quote_usd', 1.0)): t for t in missing}
+            futs = {pool.submit(_order_info, t['uid'], t['side'], t.get('dec', 6), t.get('bdec', 18), t.get('quote_usd', 1.0)): t for t in missing}
         else:
-            futs = {pool.submit(_order_limit, t['uid'], t['side'], t.get('dec', 6), t.get('bdec', 18), t.get('quote_usd', 1.0), api_slug): t for t in missing}
+            futs = {pool.submit(_order_info, t['uid'], t['side'], t.get('dec', 6), t.get('bdec', 18), t.get('quote_usd', 1.0), api_slug): t for t in missing}
         for fut, t in futs.items():
             try:
-                t['limit'] = fut.result()
+                res = fut.result()
+                if isinstance(res, tuple):
+                    lim, pf_bps, app = res
+                else:
+                    lim, pf_bps, app = res, 0, None
+                if lim is not None or 'limit' not in t:
+                    t['limit'] = lim
+                t['partner_bps'] = pf_bps
+                if pf_bps > 0 and app:
+                    t['app'] = app
             except Exception:
-                t['limit'] = None
+                if 'limit' not in t:
+                    t['limit'] = None
+                t['partner_bps'] = 0
 
 
 def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_state, solver_names, settle_out, eth_usd_fn=None, chain_cfg=None):
@@ -717,10 +761,10 @@ def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_sta
         _finalize_new_trades(rpc, new_trades, settles, seen, by_uid, block_ts, latest, now, eth_usd_fn, block_ms=block_ms)
         scan_state['earliest'] = earliest
 
-    # 3. Enrich signed limits (largest trades first), prune to 24h, sort chronologically, atomic write per token.
-    missing_before = sum(1 for x in settles if 'limit' not in x)
+    # 3. Enrich signed limits & partner-fee metadata (largest trades first), prune to 24h, sort chronologically, atomic write per token.
+    missing_before = sum(1 for x in settles if 'limit' not in x or 'partner_bps' not in x)
     _backfill_limits(settles, api_slug=api_slug)
-    if missing_before > sum(1 for x in settles if 'limit' not in x):
+    if missing_before > sum(1 for x in settles if 'limit' not in x or 'partner_bps' not in x):
         made_progress = True
     cutoff = now - SETTLE_MAX_AGE
     settles[:] = [t for t in settles if t.get('t', now) >= cutoff]
@@ -748,6 +792,8 @@ def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_sta
                 'uid': t['uid'], 'solver': sname(t), 'solverAddr': t.get('solverAddr'),
                 **({'blk': t['blk']} if t.get('blk') else {}),
                 **({'quoteUsd': t['quote_usd']} if t.get('quote_usd') else {}),
+                **({'partnerBps': t['partner_bps']} if 'partner_bps' in t else {}),
+                **({'app': t['app']} if t.get('partner_bps') and t.get('app') else {}),
             })
     out_dir = settle_out.parent
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -765,7 +811,7 @@ def step_settlements(rpc, now, latest, settles, seen, by_uid, block_ts, scan_sta
         }, separators=(',', ':')).encode()
         _atomic_write(path, body)
     # Only stay on the fast 2s backfill cadence if work remains AND this tick made progress (backs off to 15s on RPC errors).
-    return made_progress and (backfilling or any('limit' not in x for x in settles))
+    return made_progress and (backfilling or any('limit' not in x or 'partner_bps' not in x for x in settles))
 
 
 def main():
@@ -844,6 +890,8 @@ def main():
                         d = {**t, 'token': tid, 'dec': dec, 'bdec': tok['decimals']}
                         if t.get('quoteUsd'):
                             d['quote_usd'] = float(t['quoteUsd'])
+                        if 'partnerBps' in t:
+                            d['partner_bps'] = int(t['partnerBps'] or 0)
                         settles.append(d); by_uid[t['uid']] = d
             except Exception:
                 pass
